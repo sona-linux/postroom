@@ -2,6 +2,7 @@ import os
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 os.environ["POSTROOM_PROFILE"] = tempfile.mkdtemp()
 os.environ["POSTROOM_NO_KEYRING"] = "1"
@@ -167,6 +168,19 @@ class MimeTests(unittest.TestCase):
         self.assertNotIn("p{}", pm.text)
 
 
+    def test_link_ranges(self):
+        pm = mime.parse(b"See https://example.org, then https://example.org.")
+        self.assertEqual(len(pm.links), 1)
+        self.assertEqual(pm.link_ranges, [(4, 23, "https://example.org"),
+                                          (30, 49, "https://example.org")])
+
+        html = ('<p>More</p><br>  <a href="https://a"> More </a>'
+                '<p>é <a href="mailto:b@example.org">Mo<b>re</b><br>here</a></p>')
+        ranges = []
+        text, _ = mime.html_to_text(html, ranges)
+        self.assertEqual(text, "More\n\nMore\n\né More\nhere")
+        self.assertEqual(ranges, [(6, 10, "https://a"), (14, 23, "mailto:b@example.org")])
+
     def test_browser_page(self):
         pm = mime.parse(RAW)
         page = mime.browser_page(pm)
@@ -282,6 +296,23 @@ class StoreTests(unittest.TestCase):
 
 
 class ConfigTests(unittest.TestCase):
+    def test_reader_preferences(self):
+        with tempfile.TemporaryDirectory() as profile, patch.dict(os.environ, POSTROOM_PROFILE=profile):
+            self._check_reader_preferences()
+
+    def _check_reader_preferences(self):
+        c = Config()
+        self.assertFalse(c.settings.prefer_html)
+        self.assertFalse(c.settings.remote_images)
+        self.assertFalse(c.settings.allow_scripts)
+        c.settings.prefer_html = True
+        c.settings.remote_images = True
+        c.settings.allow_scripts = True
+        c.save()
+        self.assertEqual(Config.load().settings, c.settings)
+        c.path.write_text('{"settings":{"allow_scripts":"false"}}')
+        self.assertFalse(Config.load().settings.allow_scripts)
+
     def test_save_load_and_password_file(self):
         c = Config()
         c.accounts.append(Account(name="Personal", email="me@gmail.com"))

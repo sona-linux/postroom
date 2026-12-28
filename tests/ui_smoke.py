@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import traceback
+from unittest.mock import patch
 
 os.environ["POSTROOM_PROFILE"] = tempfile.mkdtemp()
 os.environ["POSTROOM_NO_KEYRING"] = "1"
@@ -14,6 +15,7 @@ os.environ.setdefault("GTK_A11Y", "atspi")
 import gi  # noqa: E402
 
 gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, GLib, Gtk  # noqa: E402
 
 from postroom import autostart, passwords, sending, session, sounds  # noqa: E402
@@ -129,6 +131,10 @@ def selecting_does_not_mark_read(win):
     check("just selecting leaves it unread", "\\seen" not in bob)
     win.msg_view.emit("activate", 2)  # Enter
     check("Enter moves to the reading pane", focus_name(win) == "reading", focus_name(win))
+    if win.web:
+        check("plain mail opens in the web document", win.web.has_focus())
+    buf = win.body.get_buffer()
+    check("text reader starts on the body", buf.props.cursor_position == body_text(win).index("Count me in."))
 
 
 @step(500)
@@ -162,6 +168,32 @@ def links_and_html(win):
 def html_mode(win):
     check("formatted version as text", "Read more" in body_text(win), body_text(win)[-120:])
     check("link found", win.shown and win.shown[1].links[0].url == "https://example.com/5")
+    win.focus_reading()
+    if win.web:
+        check("web document receives focus", win.web.has_focus())
+        check("sender scripts disabled", not win.web.get_settings().get_enable_javascript())
+        scripts = win.lookup_action("allow-scripts")
+        with patch.object(win, "_confirm") as confirm:
+            scripts.change_state(GLib.Variant.new_boolean(True))
+            check("scripts wait for confirmation", not scripts.get_state().get_boolean())
+            confirm.call_args.args[-1]()
+        check("scripts enabled after confirmation", win.web.get_settings().get_enable_javascript())
+        scripts.change_state(GLib.Variant.new_boolean(False))
+        check("scripts disabled again", not win.web.get_settings().get_enable_javascript())
+        images = win.lookup_action("remote-images")
+        check("remote images off by default", not images.get_state().get_boolean())
+        images.change_state(GLib.Variant.new_boolean(True))
+        check("image preference saved", Config.load().settings.remote_images)
+        images.change_state(GLib.Variant.new_boolean(False))
+        win._show_reader("text")  # Exercise the fallback on machines with WebKit too.
+    buf = win.body.get_buffer()
+    with patch("postroom.ui.pickers.open_link") as launch:
+        buf.place_cursor(buf.get_start_iter())
+        check("Enter on header passes through", not win._reading_key(Gdk.KEY_Return, 0))
+        buf.place_cursor(buf.get_iter_at_offset(body_text(win).index("Read more") + 2))
+        check("Enter opens link", win._reading_key(Gdk.KEY_Return, 0))
+        launch.assert_called_once_with(win, "https://example.com/5")
+    win.focus_messages()
     win.lookup_action("prefer-html").change_state(GLib.Variant.new_boolean(False))
     win.archive_selected()
 

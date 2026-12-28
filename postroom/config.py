@@ -72,7 +72,9 @@ class Account:
 @dataclass
 class Settings:
     conversations: bool = True       # group the message list into conversations
-    prefer_html: bool = False        # read the HTML part (as text) instead of the plain part
+    prefer_html: bool = False        # HTML view when the message has an HTML part
+    remote_images: bool = False      # off by default: loading one can report the open to the sender
+    allow_scripts: bool = False
     mark_read_on_open: bool = True   # mark a message read when you open it (Enter / reading pane)
     check_minutes: int = 2           # how often to check for new mail
     new_mail_sound: bool = True      # play the chime when new mail arrives
@@ -126,6 +128,9 @@ class Config:
         try:
             cfg.settings = Settings(**{k: v for k, v in data.get("settings", {}).items()
                                        if k in known_s})
+            for key in ("prefer_html", "remote_images", "allow_scripts"):
+                if not isinstance(getattr(cfg.settings, key), bool):
+                    setattr(cfg.settings, key, False)
         except (TypeError, AttributeError):
             pass
         if skipped and keep_damaged:

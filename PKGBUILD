@@ -8,6 +8,7 @@ license=('GPL-3.0-or-later' 'MPL-2.0')
 depends=('python' 'python-gobject' 'gtk4>=4.24' 'libsecret')
 checkdepends=('xorg-server-xvfb' 'xorg-xauth' 'xdotool' 'dbus' 'at-spi2-core' 'openssl')
 optdepends=('speech-dispatcher: spoken new mail while Postroom is closed'
+            'webkitgtk-6.0: HTML message view and browse mode'
             'pipewire-audio: new-mail sound through pw-play'
             'libpulse: alternative new-mail sound through paplay'
             'alsa-utils: alternative new-mail sound through aplay')

@@ -110,8 +110,10 @@ class PostroomApp(Gtk.Application):
         view = _menu([
             [("_Check for Mail", "win.refresh"), ("_Load Older Messages", "win.load-older")],
             [("_Find Messages…", "win.search"), ("Clear S_earch", "win.clear-search")],
-            [("_Group into Conversations", "win.conversations"),
-             ("Read the Formatted _Version", "win.prefer-html")],
+            [("_Group into Conversations", "win.conversations")],
+            [("HTML _View (off for Text Only)", "win.prefer-html"),
+             ("Load _Remote Images in HTML", "win.remote-images"),
+             ("Allow _JavaScript in HTML", "win.allow-scripts")],
             [("Play a Sou_nd for New Mail", "win.new-mail-sound"),
              ("Sa_y Who New Mail Is From", "win.new-mail-announce")],
             [("Next _Unread Message", "win.next-unread"),

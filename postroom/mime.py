@@ -7,6 +7,7 @@ import email.header
 import html as html_lib
 import mimetypes
 import re
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from email import policy
 from email.message import EmailMessage
@@ -44,11 +45,14 @@ class ParsedMessage:
     references: str = ""
     text: str = ""
     links: list[Link] = field(default_factory=list)
+    link_ranges: list[tuple[int, int, str]] = field(default_factory=list)
     attachments: list[Attachment] = field(default_factory=list)
     has_html: bool = False
     has_plain: bool = False
     #: The HTML body as it was sent, for opening in a web browser.
     html: str = ""
+    # Attached messages are appended to the text but are not in the HTML part.
+    attached_text: str = ""
     #: Pictures sent inside the message, by Content-ID: (content type, bytes).
     inline_images: dict[str, tuple[str, bytes]] = field(default_factory=dict)
 
@@ -64,6 +68,8 @@ class _HtmlToText(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.out: list[str] = []
         self.links: list[Link] = []
+        self.ranges: list[tuple[int, int, str]] = []
+        self.length = 0
         self.skip = 0
         self.pre = 0
         self.href: str | None = None
@@ -78,6 +84,7 @@ class _HtmlToText(HTMLParser):
         if not s:
             return
         self.out.append(s)
+        self.length += len(s)
         kept = len(s.rstrip("\n"))
         self._tail = len(s) - kept + (0 if kept else self._tail)
         self._any = True
@@ -108,6 +115,7 @@ class _HtmlToText(HTMLParser):
         elif tag in _BLOCK:
             self._nl(2 if tag in ("p", "h1", "h2", "h3", "table", "ul", "ol") else 1)
         elif tag == "a":
+            self.anchor_start = self.length
             self.href = (a.get("href") or "").strip()
             self.link_text = []
         elif tag == "img":
@@ -130,6 +138,7 @@ class _HtmlToText(HTMLParser):
             if self.href and re.match(r"(https?|mailto):", self.href, re.I):
                 text = " ".join("".join(self.link_text).split()) or self.href
                 self.links.append(Link(text, self.href))
+                self.ranges.append((self.anchor_start, self.length, self.href))
             self.href = None
         elif tag in _BLOCK:
             self._nl(2 if tag in ("p", "h1", "h2", "h3", "table", "ul", "ol") else 1)
@@ -143,21 +152,48 @@ class _HtmlToText(HTMLParser):
             self.link_text.append(data)
         self._add(data)
 
-    def text(self) -> str:
-        lines = [ln.strip() if not self.pre else ln.rstrip() for ln in "".join(self.out).split("\n")]
-        text = "\n".join(lines)
-        text = re.sub(r"\n{3,}", "\n\n", text)
-        return text.strip()
+    def text(self, ranges=None) -> str:
+        raw = "".join(self.out)
+        lines = raw.split("\n")
+        clean = [ln.strip() if not self.pre else ln.rstrip() for ln in lines]
+        text = re.sub(r"\n{3,}", "\n\n", "\n".join(clean)).strip()
+        if ranges is None or not self.ranges:
+            return text
+
+        # Map anchors through line trimming and blank-line collapse. A label can
+        # occur in ordinary prose or point to different URLs in the same message.
+        starts, shifts = [], []
+        source = target = 0
+        for line, visible in zip(lines, clean):
+            if visible.strip():
+                content = visible.strip()
+                source_start = source + line.index(content)
+                target_start = text.index(content, target)
+                starts.append(source_start)
+                shifts.append(target_start - source_start)
+                target = target_start + len(content)
+            source += len(line) + 1
+
+        def offset(pos):
+            return pos + shifts[bisect_right(starts, pos) - 1]
+
+        for start, end, url in self.ranges:
+            label = raw[start:end]
+            if label.strip():
+                start += len(label) - len(label.lstrip())
+                end -= len(label) - len(label.rstrip())
+                ranges.append((offset(start), offset(end - 1) + 1, url))
+        return text
 
 
-def html_to_text(html: str) -> tuple[str, list[Link]]:
+def html_to_text(html: str, ranges=None) -> tuple[str, list[Link]]:
     p = _HtmlToText()
     try:
         p.feed(html)
         p.close()
     except Exception:  # noqa: BLE001 - never fail on bad markup
         pass
-    return p.text(), p.links
+    return p.text(ranges), p.links
 
 
 def _content(part) -> str:
@@ -180,10 +216,11 @@ def _content(part) -> str:
     return content
 
 
-def _links_in_text(text: str) -> list[Link]:
+def _links_in_text(text: str, ranges) -> list[Link]:
     seen, out = set(), []
-    for u in _URL_RE.findall(text):
-        u = u.rstrip(".,;:")
+    for match in _URL_RE.finditer(text):
+        u = match.group().rstrip(".,;:")
+        ranges.append((match.start(), match.start() + len(u), u))
         if u not in seen:
             seen.add(u)
             out.append(Link(u, u))
@@ -328,15 +365,17 @@ def parse(raw: bytes, prefer_html: bool = False, _depth: int = 0) -> ParsedMessa
         pm.html = _content(html)
         pm.inline_images = _inline_images(msg)
     if html is not None and (prefer_html or plain is None):
-        pm.text, pm.links = html_to_text(_content(html))
+        pm.text, pm.links = html_to_text(pm.html, pm.link_ranges)
     elif plain is not None:
         pm.text = "\n\n".join(t for t in (_content(p).replace("\r\n", "\n").strip()
                                            for p in _mixed_text_parts(msg, plain)) if t)
-        pm.links = _links_in_text(pm.text)
+        pm.text = re.sub(r"\n{3,}", "\n\n", pm.text)
+        pm.links = _links_in_text(pm.text, pm.link_ranges)
         if html is not None and not pm.links:
             pm.links = html_to_text(_content(html))[1]
     elif not msg.is_multipart() and (msg.get_content_maintype() == "text" or not _is_file(msg, True)):
         pm.text = _content(msg).strip()
+    body_end = len(pm.text)
     if _depth < _NESTED_DEPTH:
         for _part, inner in _attached_messages(msg):
             try:
@@ -347,7 +386,10 @@ def parse(raw: bytes, prefer_html: bool = False, _depth: int = 0) -> ParsedMessa
             lines += [f"{k}: {v}" for k, v in (("From", sub.from_), ("Date", sub.date),
                                                ("Subject", sub.subject), ("To", sub.to)) if v]
             pm.text = "\n\n".join(t for t in (pm.text, "\n".join(lines) + "\n\n" + sub.text) if t)
+            base = len(pm.text) - len(sub.text)
+            pm.link_ranges.extend((base + a, base + b, url) for a, b, url in sub.link_ranges)
             pm.links += [link for link in sub.links if link.url not in {x.url for x in pm.links}]
+    pm.attached_text = pm.text[body_end:]
     pm.attachments = _attachments(msg)
     return pm
 
@@ -383,6 +425,104 @@ def _without_page_tags(html: str) -> str:
         html = cleaned
 
 
+def _reading_text(pm: ParsedMessage) -> tuple[str, list]:
+    """Text as Linda should hear it in the reading document. The stored text and
+    link list keep the sender's wording, so forwarding still has the addresses.
+
+    Plain mail often puts a label on one line and its address in angle brackets
+    on the next ("Check activity" then "<https://...>"). Read as written, Linda
+    says the brackets and then the whole long address as the link. Use the label
+    as the link text instead and drop that address line. An address in brackets
+    with no such label keeps its text, minus the brackets."""
+    text = pm.text
+    ranges = [[a, b, u] for a, b, u in pm.link_ranges]
+    for r in sorted(ranges, key=lambda x: x[0], reverse=True):
+        start, end, url = r
+        shown = text[start:end]
+        if not re.match(r"https?://\S+$", shown, re.I):
+            continue
+        bracketed = start > 0 and end < len(text) and text[start - 1] == "<" and text[end] == ">"
+        if not bracketed:
+            continue
+        before = text[:start - 1]
+        label, label_start = "", -1
+        if before.endswith("\n"):
+            label_start = before.rfind("\n", 0, len(before) - 1) + 1
+            label = before[label_start:-1].strip()
+            if not (1 <= len(label) <= 60 and "http" not in label.lower()
+                    and not label.endswith(tuple(".,;:!?"))
+                    and not any(a < label_start + len(label) and label_start < b
+                                for a, b, _ in ranges if (a, b) != (start, end))):
+                label, label_start = "", -1
+        if label:
+            at, old_len, new_text = label_start, end + 1 - label_start, label
+        else:
+            at, old_len, new_text = start - 1, end + 1 - (start - 1), shown
+        text = text[:at] + new_text + text[at + old_len:]
+        delta = len(new_text) - old_len
+        for rr in ranges:
+            if rr is not r and rr[0] >= at:
+                rr[0] += delta
+                rr[1] += delta
+        r[0], r[1] = at, at + len(new_text)
+    return text, sorted((tuple(r) for r in ranges), key=lambda x: x[0])
+
+
+def reading_page(header: str, pm: ParsedMessage, *, focus_body: bool = False) -> str:
+    """Build a local document from the same text as the reader. Never embed sender markup."""
+    esc = html_lib.escape
+    parts = [
+        '<!doctype html><meta charset="utf-8"><title>Message</title>'
+        '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'">'
+        '<meta http-equiv="x-dns-prefetch-control" content="off">'
+        '<meta name="referrer" content="no-referrer">'
+        '<style>body{font:1rem sans-serif;white-space:pre-wrap;overflow-wrap:anywhere;'
+        'color-scheme:light dark;margin:8px 12px}</style>'
+        '<body><p style="margin:0">',
+        esc(header.rstrip("\n")),
+        # Focus the paragraph itself so Linda starts here and Up reaches the subject.
+        '</p><p tabindex="-1" autofocus>' if focus_body else '</p><p>',
+    ]
+    text, ranges = _reading_text(pm)
+    pos = 0
+    for start, end, url in ranges:
+        parts.append(esc(text[pos:start]))
+        parts.append(f'<a href="{esc(url)}">{esc(text[start:end])}</a>')
+        pos = end
+    parts.append(esc(text[pos:] if text else "(This message has no text.)"))
+    parts.append("</p></body>")
+    return "".join(parts)
+
+
+def _message_html(pm: ParsedMessage) -> str:
+    def inline(match):
+        image = pm.inline_images.get(match.group(1))
+        if image is None:
+            return match.group(0)
+        return f"data:{image[0]};base64,{base64.b64encode(image[1]).decode('ascii')}"
+    return re.sub(r"cid:([^\s\"'>)]+)", inline, _without_page_tags(pm.html))
+
+
+def html_reading_page(header: str, pm: ParsedMessage, *, remote_images: bool, scripts: bool) -> str:
+    """Only for an opened message in the ephemeral reader. Never use for exported files."""
+    images = "data: https: http:" if remote_images else "data:"
+    script = "'unsafe-inline'" if scripts else "'none'"
+    policy = (f"default-src 'none'; img-src {images}; script-src {script}; "
+              "style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'; object-src 'none'")
+    return (
+        '<!doctype html><meta charset="utf-8"><title>Message</title>'
+        f'<meta http-equiv="Content-Security-Policy" content="{policy}">'
+        '<meta http-equiv="x-dns-prefetch-control" content="off">'
+        '<meta name="referrer" content="no-referrer">'
+        '<style>body{font:1rem sans-serif;overflow-wrap:anywhere;margin:8px 12px}'
+        'img{max-width:100%;height:auto}</style>'
+        f'<p style="white-space:pre-wrap">{html_lib.escape(header.rstrip())}</p>'
+        # Making the entire container focusable hides its descendants from Linda's quick navigation.
+        '<p style="margin:0;height:0" tabindex="-1" autofocus>\u200b</p>'
+        f'<div>{_message_html(pm)}</div>'
+        f'<div style="white-space:pre-wrap">{html_lib.escape(pm.attached_text)}</div>')
+
+
 def browser_page(pm: ParsedMessage) -> str:
     """A web page of a message, for reading in a browser: the sender's HTML if there is any,
     otherwise the plain text, under a heading with the subject and who it is from. The
@@ -390,12 +530,7 @@ def browser_page(pm: ParsedMessage) -> str:
     _PAGE_TAGS. Links you follow yourself still work."""
     esc = html_lib.escape
     if pm.html:
-        def inline(match):
-            image = pm.inline_images.get(match.group(1))
-            if image is None:
-                return match.group(0)
-            return f"data:{image[0]};base64,{base64.b64encode(image[1]).decode('ascii')}"
-        body = re.sub(r"cid:([^\s\"'>)]+)", inline, _without_page_tags(pm.html))
+        body = _message_html(pm)
     else:
         body = f'<pre style="white-space: pre-wrap; font: inherit">{esc(pm.text)}</pre>'
     subject = pm.subject or "(no subject)"

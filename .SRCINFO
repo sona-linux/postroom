@@ -15,6 +15,7 @@ pkgbase = postroom
 	depends = gtk4>=4.24
 	depends = libsecret
 	optdepends = speech-dispatcher: spoken background mail notifications
+	optdepends = webkitgtk-6.0: HTML message view and browse mode
 	optdepends = libnotify: desktop background mail notifications
 	optdepends = pipewire-audio: new-mail sound through pw-play
 	optdepends = libpulse: alternative new-mail sound through paplay

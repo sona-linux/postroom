@@ -100,21 +100,20 @@ class LinkPicker(_Picker):
         for link in links:
             text = link.text if link.text == link.url else f"{link.text} ({_short(link.url)})"
             entries.append((text, link.url))
-        self.parent_win = parent
-        super().__init__(parent, "Links in This Message", "_Find link", entries, self._open)
+        super().__init__(parent, "Links in This Message", "_Find link", entries,
+                         lambda url: open_link(parent, url))
 
-    def _open(self, url: str):
-        parent = self.parent_win
 
-        def finished(launcher, res):
-            try:
-                launcher.launch_finish(res)
-            except GLib.Error as e:
-                if not dismissed(e):   # it used to fail without a word
-                    text = f"The link couldn't be opened: {e.message}"
-                    getattr(parent, "say", lambda t, _i: announce(parent, t, True))(text, True)
-        Gtk.UriLauncher(uri=url).launch(parent, None, finished)
-        announce(parent, "Opening link in your browser")
+def open_link(parent, url: str):
+    def finished(launcher, res):
+        try:
+            launcher.launch_finish(res)
+        except GLib.Error as e:
+            if not dismissed(e):   # it used to fail without a word
+                text = f"The link couldn't be opened: {e.message}"
+                getattr(parent, "say", lambda t, _i: announce(parent, t, True))(text, True)
+    Gtk.UriLauncher(uri=url).launch(parent, None, finished)
+    announce(parent, "Opening link in your browser")
 
 
 def _short(url: str) -> str:
@@ -134,7 +133,9 @@ F10: menu bar.  Shift+F10 or the Menu key: actions for the selected message
 Folder tree and message list
 Up / Down: move.  Right: expand, or step into.  Left: collapse, or go to the parent
 Type letters: jump to a folder or sender starting with them
-Enter in the message list: read the message in the reading pane
+Enter in the message list: start at the message body. Press Up for the subject and other headers.
+Enter on a link in the message text: open the link
+With WebKitGTK, Tab and Shift+Tab move between links. In Linda browse mode use K and Shift+K.
 Escape in the reading pane: back to the message list
 
 Messages
@@ -146,7 +147,8 @@ Delete: delete (move to Trash).  Ctrl+Shift+M: archive
 Ctrl+Q: mark as read.  Ctrl+U: mark as unread.  K: star or unstar
 Alt+Down / Alt+Up: next / previous unread message
 Ctrl+Shift+O: list the links in the open message
-Ctrl+Shift+H: switch between the plain text and formatted versions
+Ctrl+Shift+H: switch between Text Only and HTML View
+View menu: remote images are off by default in opened HTML mail. JavaScript is off by default.
 Ctrl+Shift+B: open the message in your web browser (nothing is fetched from the internet)
 F5: check for new mail
 

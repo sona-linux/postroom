@@ -15,6 +15,7 @@ Requires:       gtk4
 Requires:       libsecret
 Recommends:     speech-dispatcher-utils
 Recommends:     pipewire-utils
+Recommends:     webkitgtk6.0
 
 %description
 Postroom is an IMAP and SMTP email client built for screen reader users,
