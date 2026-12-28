@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from email import policy
 from email.message import EmailMessage
 from html.parser import HTMLParser
+from urllib.parse import unquote
 
 _URL_RE = re.compile(r"https?://[^\s<>\"')\]]+", re.I)
 
@@ -46,6 +47,7 @@ class ParsedMessage:
     text: str = ""
     links: list[Link] = field(default_factory=list)
     link_ranges: list[tuple[int, int, str]] = field(default_factory=list)
+    targets: dict[str, int] = field(default_factory=dict)
     attachments: list[Attachment] = field(default_factory=list)
     has_html: bool = False
     has_plain: bool = False
@@ -60,7 +62,7 @@ class ParsedMessage:
 _BLOCK = {"p", "div", "section", "article", "header", "footer", "main", "aside", "nav", "table",
           "tr", "ul", "ol", "dl", "dt", "dd", "blockquote", "pre", "form", "fieldset", "figure",
           "h1", "h2", "h3", "h4", "h5", "h6", "hr", "address", "center"}
-_SKIP = {"script", "style", "head", "title", "noscript", "template", "svg"}
+_SKIP = {"script", "style", "head", "title", "template", "svg"}
 
 
 class _HtmlToText(HTMLParser):
@@ -69,6 +71,7 @@ class _HtmlToText(HTMLParser):
         self.out: list[str] = []
         self.links: list[Link] = []
         self.ranges: list[tuple[int, int, str]] = []
+        self.targets: dict[str, int] = {}
         self.length = 0
         self.skip = 0
         self.pre = 0
@@ -97,9 +100,12 @@ class _HtmlToText(HTMLParser):
         a = dict(attrs)
         if tag in _SKIP:
             self.skip += 1
-        elif self.skip:
+        if self.skip:
             return
-        elif tag == "br":
+        for name in (a.get("id"), a.get("name") if tag == "a" else None):
+            if name:
+                self.targets.setdefault(name, self.length)
+        if tag == "br":
             self._add("\n")
         elif tag == "li":
             self._nl()
@@ -118,10 +124,13 @@ class _HtmlToText(HTMLParser):
             self.anchor_start = self.length
             self.href = (a.get("href") or "").strip()
             self.link_text = []
+            self.label = a.get("aria-label") or a.get("title") or self.href
         elif tag == "img":
-            alt = (a.get("alt") or "").strip()
-            if alt and len(alt) < 80:
+            alt = (a.get("alt") or a.get("aria-label") or a.get("title") or "").strip()
+            if alt:
                 self._add(f" {alt} ")
+                if self.href:
+                    self.link_text.append(alt)
 
     def handle_endtag(self, tag):
         if tag in _SKIP:
@@ -135,7 +144,10 @@ class _HtmlToText(HTMLParser):
             self.quote = max(0, self.quote - 1)
             self._nl(2)
         elif tag == "a":
-            if self.href and re.match(r"(https?|mailto):", self.href, re.I):
+            if self.href and re.match(r"(?:(?:https?|mailto):|#.+)", self.href, re.I):
+                if not "".join(self.link_text).strip():
+                    self._add(self.label)
+                    self.link_text.append(self.label)
                 text = " ".join("".join(self.link_text).split()) or self.href
                 self.links.append(Link(text, self.href))
                 self.ranges.append((self.anchor_start, self.length, self.href))
@@ -152,17 +164,22 @@ class _HtmlToText(HTMLParser):
             self.link_text.append(data)
         self._add(data)
 
-    def text(self, ranges=None) -> str:
+    def text(self, ranges=None, targets=None) -> str:
         raw = "".join(self.out)
         lines = raw.split("\n")
         clean = [ln.strip() if not self.pre else ln.rstrip() for ln in lines]
         text = re.sub(r"\n{3,}", "\n\n", "\n".join(clean)).strip()
-        if ranges is None or not self.ranges:
+
+        def valid(url):
+            return not url.startswith("#") or unquote(url[1:]) in self.targets
+
+        self.links = [link for link in self.links if valid(link.url)]
+        if ranges is None or not self.ranges or not text:
             return text
 
         # Map anchors through line trimming and blank-line collapse. A label can
         # occur in ordinary prose or point to different URLs in the same message.
-        starts, shifts = [], []
+        starts, ends, shifts = [], [], []
         source = target = 0
         for line, visible in zip(lines, clean):
             if visible.strip():
@@ -170,6 +187,7 @@ class _HtmlToText(HTMLParser):
                 source_start = source + line.index(content)
                 target_start = text.index(content, target)
                 starts.append(source_start)
+                ends.append(source_start + len(content))
                 shifts.append(target_start - source_start)
                 target = target_start + len(content)
             source += len(line) + 1
@@ -178,6 +196,14 @@ class _HtmlToText(HTMLParser):
             return pos + shifts[bisect_right(starts, pos) - 1]
 
         for start, end, url in self.ranges:
+            if not valid(url):
+                continue
+            if targets is not None and url.startswith("#"):
+                # An empty named anchor often precedes whitespace or a block boundary.
+                name = unquote(url[1:])
+                pos = self.targets[name]
+                line = bisect_right(ends, pos)
+                targets[name] = offset(max(pos, starts[line])) if line < len(starts) else len(text)
             label = raw[start:end]
             if label.strip():
                 start += len(label) - len(label.lstrip())
@@ -186,14 +212,14 @@ class _HtmlToText(HTMLParser):
         return text
 
 
-def html_to_text(html: str, ranges=None) -> tuple[str, list[Link]]:
+def html_to_text(html: str, ranges=None, targets=None) -> tuple[str, list[Link]]:
     p = _HtmlToText()
     try:
         p.feed(html)
         p.close()
     except Exception:  # noqa: BLE001 - never fail on bad markup
         pass
-    return p.text(ranges), p.links
+    return p.text(ranges, targets), p.links
 
 
 def _content(part) -> str:
@@ -201,6 +227,19 @@ def _content(part) -> str:
     that is not text (a mail sent as application/octet-stream, for
     example) and a message for message/rfc822; both used to crash
     opening the mail (December 23, 2026)."""
+    if part.get_content_type() == "text/html" and not part.get_content_charset():
+        # MIME defaults to ASCII. Many senders put the charset only in the HTML.
+        data = part.get_payload(decode=True) or b""
+        charset = re.search(rb"""<meta\b[^>]*?\bcharset\s*=\s*["']?([\w.-]+)""", data[:4096], re.I)
+        if charset and re.fullmatch(rb"(?:utf-?8|windows-125[0-8]|iso-8859-\d+|shift_jis|gb18030|big5)", charset[1], re.I):
+            try:
+                return data.decode(charset[1].decode("ascii"), "replace")
+            except (LookupError, UnicodeError, ValueError):
+                pass
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError:
+            return data.decode("windows-1252", "replace")
     try:
         content = part.get_content()
     except (LookupError, ValueError, AssertionError, KeyError):
@@ -348,6 +387,26 @@ def _mixed_text_parts(msg: EmailMessage, plain) -> list:
     return parts if plain in parts else [plain]
 
 
+def _mixed_html(msg: EmailMessage) -> str:
+    """Inline parts are consecutive sections, unlike multipart/alternative."""
+    if msg.get_content_type() != "multipart/mixed":
+        return ""
+    sections = []
+    for part in msg.iter_parts():
+        if part.is_attachment() or part.get_content_maintype() == "message":
+            continue
+        body = part.get_body(preferencelist=("html", "plain"))
+        if body is None or _is_file(body, False):
+            continue
+        content = _content(body)
+        if body.get_content_type() == "text/plain":
+            ranges = []
+            _links_in_text(content, ranges)
+            content = f"<pre>{_linked_text(content, ranges)}</pre>"
+        sections.append(content)
+    return "<br>".join(sections) if len(sections) > 1 else ""
+
+
 #: How deep messages inside messages are read out. Deeper ones are still attachments.
 _NESTED_DEPTH = 3
 
@@ -362,18 +421,26 @@ def parse(raw: bytes, prefer_html: bool = False, _depth: int = 0) -> ParsedMessa
     html = msg.get_body(preferencelist=("html",))
     pm.has_plain, pm.has_html = plain is not None, html is not None
     if html is not None:
-        pm.html = _content(html)
+        pm.html = _mixed_html(msg)
+        if pm.html:
+            plain = None
+        else:
+            pm.html = _content(html)
         pm.inline_images = _inline_images(msg)
-    if html is not None and (prefer_html or plain is None):
-        pm.text, pm.links = html_to_text(pm.html, pm.link_ranges)
-    elif plain is not None:
+    # A plain alternative can omit an entire digest's internal navigation.
+    use_html = bool(pm.html.strip()) and (prefer_html or plain is None or not _content(plain).strip())
+    if use_html or re.search(r"""href\s*=\s*["']?\s*#""", pm.html, re.I):
+        pm.text, pm.links = html_to_text(pm.html, pm.link_ranges, pm.targets)
+        use_html = use_html or bool(pm.targets)
+    if plain is not None and not use_html:
+        pm.link_ranges.clear()
         pm.text = "\n\n".join(t for t in (_content(p).replace("\r\n", "\n").strip()
                                            for p in _mixed_text_parts(msg, plain)) if t)
         pm.text = re.sub(r"\n{3,}", "\n\n", pm.text)
         pm.links = _links_in_text(pm.text, pm.link_ranges)
         if html is not None and not pm.links:
-            pm.links = html_to_text(_content(html))[1]
-    elif not msg.is_multipart() and (msg.get_content_maintype() == "text" or not _is_file(msg, True)):
+            pm.links = [link for link in html_to_text(pm.html)[1] if not link.url.startswith("#")]
+    elif html is None and not msg.is_multipart() and (msg.get_content_maintype() == "text" or not _is_file(msg, True)):
         pm.text = _content(msg).strip()
     body_end = len(pm.text)
     if _depth < _NESTED_DEPTH:
@@ -387,8 +454,11 @@ def parse(raw: bytes, prefer_html: bool = False, _depth: int = 0) -> ParsedMessa
                                                ("Subject", sub.subject), ("To", sub.to)) if v]
             pm.text = "\n\n".join(t for t in (pm.text, "\n".join(lines) + "\n\n" + sub.text) if t)
             base = len(pm.text) - len(sub.text)
-            pm.link_ranges.extend((base + a, base + b, url) for a, b, url in sub.link_ranges)
-            pm.links += [link for link in sub.links if link.url not in {x.url for x in pm.links}]
+            pm.link_ranges.extend((base + a, base + b, url) for a, b, url in sub.link_ranges
+                                  if not url.startswith("#"))
+            existing = {link.url for link in pm.links}
+            pm.links += [link for link in sub.links
+                         if not link.url.startswith("#") and link.url not in existing]
     pm.attached_text = pm.text[body_end:]
     pm.attachments = _attachments(msg)
     return pm
@@ -436,6 +506,7 @@ def _reading_text(pm: ParsedMessage) -> tuple[str, list]:
     with no such label keeps its text, minus the brackets."""
     text = pm.text
     ranges = [[a, b, u] for a, b, u in pm.link_ranges]
+    ranges.extend([pos, pos, name] for name, pos in pm.targets.items())
     for r in sorted(ranges, key=lambda x: x[0], reverse=True):
         start, end, url = r
         shown = text[start:end]
@@ -465,7 +536,25 @@ def _reading_text(pm: ParsedMessage) -> tuple[str, list]:
                 rr[0] += delta
                 rr[1] += delta
         r[0], r[1] = at, at + len(new_text)
-    return text, sorted((tuple(r) for r in ranges), key=lambda x: x[0])
+    return text, sorted((tuple(r) for r in ranges), key=lambda x: (x[0], x[1]))
+
+
+def _linked_text(text, ranges):
+    esc = html_lib.escape
+    parts = []
+    pos = 0
+    for start, end, url in ranges:
+        if start == end:
+            start = max(start, pos)
+            parts.append(esc(text[pos:start]))
+            parts.append(f'<span id="{esc(url)}" tabindex="-1"></span>')
+            pos = start
+            continue
+        parts.append(esc(text[pos:start]))
+        parts.append(f'<a href="{esc(url)}">{esc(text[start:end])}</a>')
+        pos = end
+    parts.append(esc(text[pos:]))
+    return "".join(parts)
 
 
 def reading_page(header: str, pm: ParsedMessage, *, focus_body: bool = False) -> str:
@@ -484,23 +573,18 @@ def reading_page(header: str, pm: ParsedMessage, *, focus_body: bool = False) ->
         '</p><p tabindex="-1" autofocus>' if focus_body else '</p><p>',
     ]
     text, ranges = _reading_text(pm)
-    pos = 0
-    for start, end, url in ranges:
-        parts.append(esc(text[pos:start]))
-        parts.append(f'<a href="{esc(url)}">{esc(text[start:end])}</a>')
-        pos = end
-    parts.append(esc(text[pos:] if text else "(This message has no text.)"))
+    parts.append(_linked_text(text, ranges) if text else "(This message has no text.)")
     parts.append("</p></body>")
     return "".join(parts)
 
 
 def _message_html(pm: ParsedMessage) -> str:
     def inline(match):
-        image = pm.inline_images.get(match.group(1))
+        image = pm.inline_images.get(unquote(match.group(1)))
         if image is None:
             return match.group(0)
         return f"data:{image[0]};base64,{base64.b64encode(image[1]).decode('ascii')}"
-    return re.sub(r"cid:([^\s\"'>)]+)", inline, _without_page_tags(pm.html))
+    return re.sub(r"cid:([^\s\"'>)]+)", inline, _without_page_tags(pm.html), flags=re.I)
 
 
 def html_reading_page(header: str, pm: ParsedMessage, *, remote_images: bool, scripts: bool) -> str:
@@ -529,8 +613,10 @@ def browser_page(pm: ParsedMessage) -> str:
     sender's HTML cannot take the browser anywhere by itself: see BROWSER_POLICY and
     _PAGE_TAGS. Links you follow yourself still work."""
     esc = html_lib.escape
-    if pm.html:
+    if pm.html.strip():
         body = _message_html(pm)
+        if pm.attached_text:
+            body += f"<pre>{esc(pm.attached_text)}</pre>"
     else:
         body = f'<pre style="white-space: pre-wrap; font: inherit">{esc(pm.text)}</pre>'
     subject = pm.subject or "(no subject)"

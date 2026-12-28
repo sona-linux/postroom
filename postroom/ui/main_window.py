@@ -928,6 +928,8 @@ class MainWindow(Gtk.ApplicationWindow):
         uri = action.get_request().get_uri()
         if uri == "about:blank" and action.get_navigation_type() == WebKit.NavigationType.OTHER:
             return False
+        if kind == WebKit.PolicyDecisionType.NAVIGATION_ACTION and uri.startswith("about:blank#"):
+            return False  # WebKit moves the caret within the current message.
         decision.ignore()
         if (self.shown and action.is_user_gesture()
                 and action.get_navigation_type() == WebKit.NavigationType.LINK_CLICKED
@@ -1388,6 +1390,32 @@ class MainWindow(Gtk.ApplicationWindow):
                         it.bump()
 
     # ===== links, sync, settings ============================================================
+    def follow_fragment(self, url):
+        from urllib.parse import unquote
+        if not self.shown:
+            return
+        pos = self.shown[1].targets.get(unquote(url[1:]))
+        if pos is None:
+            return
+        self.focus_reading()
+        if self.reader.get_visible_child_name() == "web":
+            def jump(view, event):
+                if event == WebKit.LoadEvent.FINISHED:
+                    view.disconnect(handler)
+                    if self.shown is message:
+                        view.load_uri("about:blank" + url)
+
+            if self.web.is_loading():
+                message = self.shown
+                handler = self.web.connect("load-changed", jump)
+            else:
+                self.web.load_uri("about:blank" + url)
+        else:
+            buf = self.body.get_buffer()
+            target = buf.get_iter_at_offset(len(self._header) + pos)
+            buf.place_cursor(target)
+            self.body.scroll_to_iter(target, 0, True, 0, 0)
+
     def show_links(self):
         if not self.shown:
             return self.say("Open a message first")

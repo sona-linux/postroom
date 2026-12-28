@@ -99,12 +99,17 @@ class LinkPicker(_Picker):
         entries = []
         for link in links:
             text = link.text if link.text == link.url else f"{link.text} ({_short(link.url)})"
+            if link.url.startswith("#"):
+                text = f"{link.text} (in this message)"
             entries.append((text, link.url))
         super().__init__(parent, "Links in This Message", "_Find link", entries,
                          lambda url: open_link(parent, url))
 
 
 def open_link(parent, url: str):
+    if url.startswith("#"):
+        return parent.follow_fragment(url)
+
     def finished(launcher, res):
         try:
             launcher.launch_finish(res)

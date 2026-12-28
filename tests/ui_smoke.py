@@ -193,6 +193,16 @@ def html_mode(win):
         buf.place_cursor(buf.get_iter_at_offset(body_text(win).index("Read more") + 2))
         check("Enter opens link", win._reading_key(Gdk.KEY_Return, 0))
         launch.assert_called_once_with(win, "https://example.com/5")
+    from postroom import mime
+    original = win.shown
+    digest = mime.parse(b'Content-Type: text/html\r\n\r\n<a href="#1">Jump</a><p id="1">Story</p>')
+    win.shown = (original[0], digest)
+    buf.set_text(win._header + digest.text)
+    buf.place_cursor(buf.get_iter_at_offset(len(win._header)))
+    check("Enter follows a local link", win._reading_key(Gdk.KEY_Return, 0))
+    check("caret reaches the story", buf.get_iter_at_mark(buf.get_insert()).get_offset()
+          == len(win._header) + digest.text.index("Story"))
+    win.shown = original
     win.focus_messages()
     win.lookup_action("prefer-html").change_state(GLib.Variant.new_boolean(False))
     win.archive_selected()

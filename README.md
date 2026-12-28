@@ -21,6 +21,9 @@ also move between links. Press Enter to open one or Escape to return to the mess
 Use **View, HTML View** or **Ctrl+Shift+H** to switch between Text Only and HTML View.
 Postroom remembers your choice. Text Only is the initial view and still supports links.
 HTML View preserves headings, lists, tables and embedded images when HTML is available.
+In digests, follow a topic link to jump within the message. Ctrl+Shift+O lists these links
+as "in this message". When only the HTML part contains the jumps, Text Only uses its
+text and links without loading sender markup, images or scripts.
 Selecting a message previews text. Open it to load the HTML.
 
 - **Load Remote Images in HTML** is off by default. Loading an image can tell the sender

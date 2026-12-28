@@ -55,6 +55,59 @@ class PrivateTests(unittest.TestCase):
         self.assertIn("default-src 'none'", page)
         self.assertIn('http-equiv="x-dns-prefetch-control" content="off"', page)
 
+    def test_digest_navigation_in_both_views(self):
+        raw = (b'Content-Type: multipart/alternative; boundary=B\r\n\r\n'
+               b'--B\r\nContent-Type: text/plain\r\n\r\nTopics: News\r\n'
+               b'--B\r\nContent-Type: text/html\r\n\r\n'
+               b'<a name="topics"></a><p>Topics</p><table><tr><td>1.</td>'
+               b'<td><a href="#item%201"> News </a></td></tr></table>'
+               b'<h2 id="item 1">News</h2><p>Details</p><a href="#topics">Top</a>'
+               b'<a href="#missing">Missing</a>\r\n--B--\r\n')
+        for prefer_html in (False, True):
+            pm = mime.parse(raw, prefer_html)
+            self.assertEqual([link.url for link in pm.links], ["#item%201", "#topics"])
+            self.assertEqual(pm.targets, {"topics": 0, "item 1": pm.text.rindex("News")})
+            page = mime.reading_page("", pm)
+            self.assertIn('<a href="#item%201">News</a>', page)
+            self.assertIn('<span id="item 1" tabindex="-1"></span>News', page)
+            self.assertIn('<a href="#topics">Top</a>', page)
+            self.assertNotIn("#missing", page)
+            html = mime.html_reading_page("", pm, remote_images=False, scripts=False)
+            self.assertIn('<h2 id="item 1">News</h2>', html)
+            self.assertIn('<a name="topics">', html)
+
+    def test_mixed_sections_and_image_links(self):
+        alt = "A detailed description " * 6
+        pm = mime.parse((f'Content-Type: multipart/mixed; boundary=B\r\n\r\n'
+                         f'--B\r\nContent-Type: text/plain\r\n\r\n<First>\r\n'
+                         f'--B\r\nContent-Type: text/html\r\n\r\n'
+                         f'<a href="https://example.org"><img src="CID:x%40y" alt="{alt}"></a>'
+                         f'<a href="https://example.org/next" aria-label="Next"></a>\r\n'
+                         f'--B\r\nContent-Type: image/png\r\nContent-ID: <x@y>\r\n\r\npic\r\n'
+                         f'--B\r\nContent-Type: text/html\r\n\r\n<p>Last</p>\r\n'
+                         f'--B\r\nContent-Type: text/html\r\nContent-Disposition: attachment\r\n\r\n'
+                         f'Separate\r\n--B--\r\n').encode())
+        self.assertEqual([link.text for link in pm.links], [alt.strip(), "Next"])
+        for page in (mime.reading_page("", pm), mime.browser_page(pm)):
+            self.assertLess(page.index("&lt;First&gt;"), page.index(alt.strip()))
+            self.assertLess(page.index(alt.strip()), page.index("Last"))
+            self.assertNotIn("Separate", page)
+        self.assertIn("data:image/png;base64,cGlj", mime.browser_page(pm))
+
+    def test_empty_alternative_falls_back_to_content(self):
+        for plain, html, prefer_html in [(b"", b"<p>Content</p>", False), (b"Content", b"", True)]:
+            raw = (b"Content-Type: multipart/alternative; boundary=B\r\n\r\n"
+                   b"--B\r\nContent-Type: text/plain\r\n\r\n" + plain +
+                   b"\r\n--B\r\nContent-Type: text/html\r\n\r\n" + html + b"\r\n--B--\r\n")
+            self.assertEqual(mime.parse(raw, prefer_html).text, "Content")
+
+    def test_html_charset_and_script_free_fallback(self):
+        for markup in (b'<meta charset="windows-1252">caf\xe9', b'caf\xc3\xa9'):
+            pm = mime.parse(b'Content-Type: text/html\r\n\r\n' + markup +
+                            b'<script>ignore()</script><noscript> Details</noscript>')
+            self.assertEqual(pm.text, "caf\u00e9 Details")
+            self.assertIn("caf\u00e9", mime.browser_page(pm))
+
     def test_plain_label_line_becomes_the_link_text(self):
         pm = mime.parse(b"Content-Type: text/plain\r\n\r\n"
                         b"A new sign-in on Linux\r\n\r\n\r\nserrebi101@gmail.com\r\n"
