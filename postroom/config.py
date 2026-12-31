@@ -51,6 +51,16 @@ class Account:
     #: "Tell me about new mail when Postroom is closed": True or False once you chose, None
     #: for an account from before there was a choice (Postroom asks you once).
     notify_closed: bool | None = None
+    #: Additional email addresses or aliases belonging to this account ("me" in mail rules).
+    aliases: list[str] = field(default_factory=list)
+
+    @property
+    def own_addresses(self) -> set[str]:
+        out = {self.email.strip().casefold()} if self.email.strip() else set()
+        for alias in self.aliases or ():
+            if isinstance(alias, str) and alias.strip():
+                out.add(alias.strip().casefold())
+        return out
 
     @property
     def login(self) -> str:
@@ -122,7 +132,13 @@ class Config:
         accounts = data.get("accounts", [])
         for a in accounts if isinstance(accounts, list) else []:
             try:
-                cfg.accounts.append(Account(**{k: v for k, v in a.items() if k in known_a}))
+                clean_a = {k: v for k, v in a.items() if k in known_a}
+                if "aliases" in clean_a:
+                    raw_aliases = clean_a["aliases"]
+                    clean_a["aliases"] = ([str(x).strip() for x in raw_aliases
+                                           if isinstance(x, str) and str(x).strip()]
+                                          if isinstance(raw_aliases, list) else [])
+                cfg.accounts.append(Account(**clean_a))
             except (TypeError, AttributeError):   # an entry without a name or address
                 skipped += 1
         try:

@@ -1,7 +1,7 @@
 """Private, durable local drafts and copies of accepted outgoing messages."""
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, fields
 import json
 import os
 from pathlib import Path
@@ -61,7 +61,9 @@ class DraftStore:
             data['attachments'] = [Attachment(*a) for a in self.db.execute(
                 'SELECT filename, content_type, data FROM attachments WHERE draft=? ORDER BY position',
                 (draft_id,))]
-        return row[0], Draft(**data), row[1]
+            known = {f.name for f in fields(Draft)}
+            clean = {k: v for k, v in data.items() if k in known}
+        return row[0], Draft(**clean), row[1]
 
     def list(self):
         """Metadata only; don't load every attachment just to populate the picker."""

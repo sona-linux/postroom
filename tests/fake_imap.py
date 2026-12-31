@@ -73,8 +73,10 @@ class FakeClient:
         self.password = password
         self.selected = None
         self.caps = {"X-GM-EXT-1", "MOVE", "UIDPLUS"}
+        self.last_copyuid = {}
         if FakeClient.mailbox is None:
             FakeClient.mailbox = Mailbox()
+        self._folders = list(FOLDERS)
 
     @property
     def mb(self):
@@ -94,7 +96,16 @@ class FakeClient:
         pass
 
     def list_folders(self):
-        return list(FOLDERS)
+        extra = [Folder(p, p.rsplit("/", 1)[-1], "/")
+                 for p in self.mb.folders if not any(f.path == p for f in self._folders)]
+        return list(self._folders) + extra
+
+    def create_folder(self, name, parent="", delimiter="/"):
+        raw_path = f"{parent}{delimiter}{name}" if parent else name
+        self.mb.folders.setdefault(raw_path, {})
+        if not any(f.path == raw_path for f in self._folders):
+            self._folders.append(Folder(raw_path, name, delimiter))
+        return raw_path
 
     def status(self, path):
         msgs = self.mb.folders[path]
@@ -154,17 +165,40 @@ class FakeClient:
         return {u: set(f) for u, (_, f) in self.mb.folders[path].items()}
 
     def fetch_body(self, path, uid):
+        if uid not in self.mb.folders.get(path, {}):
+            from postroom.imap import MessageGone
+            raise MessageGone("The message is no longer on the server.")
         return self.mb.folders[path][uid][0]
+
+    def fetch_full_headers(self, path, uid):
+        raw = self.fetch_body(path, uid)
+        sep = b"\r\n\r\n" if b"\r\n\r\n" in raw else b"\n\n"
+        return raw.split(sep, 1)[0] + sep
 
     def set_flags(self, path, uids, flags, add):
         for u in uids:
-            f = self.mb.folders[path][u][1]
-            (f.add if add else f.discard)(flags.lower())
+            if u in self.mb.folders.get(path, {}):
+                f = self.mb.folders[path][u][1]
+                (f.add if add else f.discard)(flags.lower())
+
+    def copy(self, path, uids, dest):
+        self.mb.folders.setdefault(dest, {})
+        mapping = {}
+        for u in uids:
+            raw, f = self.mb.folders[path][u]
+            new_uid = self.mb.add(dest, raw, set(f), self.mb.thr.get(u, "copy"))
+            mapping[u] = new_uid
+        self.last_copyuid = mapping
+        return mapping
 
     def move(self, path, uids, dest):
+        self.mb.folders.setdefault(dest, {})
+        mapping = {}
         for u in uids:
             raw, f = self.mb.folders[path].pop(u)
-            self.mb.folders[dest][u] = (raw, f)
+            new_uid = self.mb.add(dest, raw, set(f), self.mb.thr.get(u, "move"))
+            mapping[u] = new_uid
+        self.last_copyuid = mapping
 
     def delete_forever(self, path, uids):
         for u in uids:

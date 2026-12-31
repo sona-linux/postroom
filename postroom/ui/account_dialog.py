@@ -133,6 +133,9 @@ class AccountDialog(Gtk.Window):
         self.imap_port = self._field(sgrid, 1, "IMAP p_ort")
         self.smtp_host = self._field(sgrid, 2, "S_MTP server")
         self.smtp_port = self._field(sgrid, 3, "SMTP po_rt")
+        self.aliases_entry = self._field(sgrid, 4, "Additional _aliases (comma-separated)")
+        set_description(self.aliases_entry,
+                        "Optional extra email addresses belonging to this account, used for 'me' conditions in mail rules.")
         grid.attach(exp, 0, 8, 2, 1)
 
         self.error = Gtk.Label(wrap=True, xalign=0, selectable=True, visible=False)
@@ -162,6 +165,7 @@ class AccountDialog(Gtk.Window):
         self.imap_port.set_text(str(a.imap_port))
         self.smtp_host.set_text(a.smtp_host)
         self.smtp_port.set_text(str(a.smtp_port))
+        self.aliases_entry.set_text(", ".join(a.aliases or []))
         # Server settings are looked up from the address unless you change them yourself.
         self._filling = False
         self._servers_edited = account is not None
@@ -323,6 +327,8 @@ class AccountDialog(Gtk.Window):
         if not self.imap_host.get_text().strip() or not self.smtp_host.get_text().strip():
             return "Enter both IMAP and SMTP server names in Server settings."
         base = self.account or Account(name="", email="")
+        raw_aliases = (self.aliases_entry.get_text() if hasattr(self, "aliases_entry") else "")
+        aliases = [x.strip() for x in raw_aliases.split(",") if x.strip()] if hasattr(self, "aliases_entry") else list(base.aliases)
         return replace(base, account_type=self._selected_type, name=self.name.get_text().strip() or email,
                        full_name=self.full_name.get_text().strip(), email=email,
                        imap_host=self.imap_host.get_text().strip() or "imap.gmail.com",
@@ -330,7 +336,7 @@ class AccountDialog(Gtk.Window):
                        imap_security="starttls" if imap_port == 143 else "ssl",
                        smtp_host=self.smtp_host.get_text().strip() or "smtp.gmail.com",
                        smtp_port=smtp_port, smtp_security="", auth=auth,
-                       notify_closed=self._notify_choice())
+                       notify_closed=self._notify_choice(), aliases=aliases)
 
     def _find_servers(self, email: str) -> autoconfig.ServerConfig | None:
         """Look the servers up (worker thread). None means keep what is in the fields."""

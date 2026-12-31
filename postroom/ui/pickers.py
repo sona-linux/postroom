@@ -171,6 +171,14 @@ Alt+A: attach a file
 F6 / Shift+F6: move between fields
 Ctrl+S: save draft. Ctrl+Enter or Alt+S: send
 Escape: save draft and close. Discard button: delete draft after confirmation
+
+Mail rules, alerts and Outbox
+Shift+F10 or Message, Rules: Create Rule, Always Move From Sender, Always Move Sent To,
+Explain Rules for This Message, Run Rules Now, Manage Rules and Alerts
+File, Manage Rules and Alerts: create, edit, reorder, test, run, import, export, repair
+and review activity history for incoming and outgoing rules
+View, New Item Alerts: review, open, dismiss or clear custom rule alerts
+File, Outbox: review delayed outgoing mail, Edit, Send Now or Cancel Send
 """
 
 
@@ -269,6 +277,10 @@ class LocalSentWindow(Gtk.Window):
         status = Gtk.Label(wrap=True, xalign=0)
         box.append(status)
         save = Gtk.Button(label='_Save Copy', use_underline=True)
+        if hasattr(parent, "open_rules_menu_for_parsed"):
+            rules_btn = Gtk.Button(label='_Rules…', use_underline=True)
+            rules_btn.connect('clicked', lambda *_: parent.open_rules_menu_for_parsed(pm))
+            box.append(rules_btn)
         box.append(save)
         def write(*_):
             import os

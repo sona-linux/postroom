@@ -235,6 +235,43 @@ failure to file the server's Sent copy is reported separately from delivery. The
 message window closes as soon as the mail is accepted; the copy in Sent is filed
 afterwards, so a slow Sent folder never keeps the window open.
 
+## Mail rules and alerts
+
+Postroom has classic Outlook-style rules. Select a message, open its context
+menu (Shift+F10), and use the Rules submenu: Create Rule, Always Move Messages
+From This Sender, Always Move Messages Sent To, Manage Rules and Alerts, and
+Run Rules Now. Create Rule pre-fills sender, subject and recipient checkboxes;
+Advanced Options carries those choices into the full editor. Manage Rules and
+Alerts also lives on the File menu, with New, Edit, Duplicate, reorder,
+enable/disable, Test Rule, Run Rules Now, Import, Export, Activity History and
+Repair.
+
+Conditions and exceptions share one catalogue: people and domains, subject and
+body text, headers, attachments, size, dates, importance, read/flag state,
+categories and message type. All conditions must match by default; any matching
+exception vetoes the rule. Advanced groups support match-any, negation and
+nesting. Actions include move, copy, archive, junk, trash, permanent delete,
+mark read/unread, categories, follow-up flags, sounds, desktop notifications
+and the New Item Alerts list, forwarding, template replies, outgoing Cc/Bcc,
+receipts and delivery delay of 1 to 120 minutes through the Outbox. Stop
+Processing More Rules ends evaluation for that message.
+
+Rules run in priority order on real new deliveries, including mail that arrived
+while Postroom was closed. A first sync only sets a baseline, so existing mail
+is never replayed; use Run Rules Now for historical mail. Preview uses the same
+evaluator as execution and changes nothing. If a needed body or header is
+unavailable, the rule is deferred rather than guessed. Local rules always work;
+server-side Sieve (ManageSieve) and Microsoft Graph rules are offered only when
+the whole rule can be represented faithfully, and the limitation is explained
+instead of silently dropping an exception or Stop. Export and import use
+versioned UTF-8 JSON; imported rules start disabled. Outlook .rwz files are not
+renamed JSON: Postroom shows a manual migration checklist instead.
+
+Delayed outgoing mail waits in the Outbox (File, Outbox) with Edit, Cancel Send
+and Send Now. Automatic replies and forwards skip bulk, list, bounce and
+auto-submitted mail, and use cooldowns to prevent loops. Everything is keyboard
+operable; rule descriptions are plain selectable text, never mouse-only links.
+
 ## Search and older mail
 
 Ctrl+F or View, Find Messages opens a separate search window for the current

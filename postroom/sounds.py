@@ -73,13 +73,66 @@ def player() -> list[str] | None:
 
 def play_new_mail() -> bool:
     """Start the chime and return at once. False if there is no way to play it."""
+    return play_sound_file(new_mail_path()) is not None
+
+
+_preview_proc: subprocess.Popen | None = None
+
+
+def validate_sound_file(path: str | Path) -> str | None:
+    """Return an accessible error message if `path` is missing or not a valid WAV/audio file."""
+    p = Path(path).expanduser()
+    if not p.is_file():
+        return f"Sound file not found: {p}"
+    if p.suffix.lower() == ".wav":
+        try:
+            with wave.open(str(p), "rb") as w:
+                if w.getnframes() < 0 or w.getframerate() <= 0:
+                    return f"Invalid WAV audio file: {p}"
+        except (wave.Error, EOFError, OSError) as e:
+            return f"Could not read WAV sound file ({e}): {p}"
+    return None
+
+
+def play_sound_file(path: str | Path | None = None) -> subprocess.Popen | None:
+    """Play a chosen sound file (or built-in chime when empty/None) asynchronously."""
+    target = new_mail_path() if not path else Path(path).expanduser()
+    if not target.is_file():
+        return None
     cmd = player()
     if cmd is None:
-        return False
+        return None
     try:
-        subprocess.Popen(cmd + [str(new_mail_path())], stdin=subprocess.DEVNULL,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         start_new_session=True)
-        return True
+        return subprocess.Popen(cmd + [str(target)], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                start_new_session=True)
     except OSError:
-        return False
+        return None
+
+
+def start_preview(path: str | Path | None = None) -> tuple[bool, str]:
+    """Start previewing a sound, stopping any previous preview."""
+    global _preview_proc
+    stop_preview()
+    if path:
+        err = validate_sound_file(path)
+        if err:
+            return False, err
+    proc = play_sound_file(path)
+    if proc is None:
+        return False, "No audio player (pw-play, paplay, or aplay) is available on this system."
+    _preview_proc = proc
+    return True, "Playing sound preview."
+
+
+def stop_preview() -> bool:
+    """Stop any currently playing sound preview."""
+    global _preview_proc
+    proc, _preview_proc = _preview_proc, None
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+            return True
+        except OSError:
+            pass
+    return False

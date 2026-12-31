@@ -55,7 +55,7 @@ def describe(acc) -> str:
         extra = [s for s, st in (("expanded", Atspi.StateType.EXPANDED),
                                  ("collapsed", Atspi.StateType.COLLAPSED),
                                  ("selected", Atspi.StateType.SELECTED)) if states.contains(st)]
-        if not name and role in ("text", "label"):
+        if not name and role in ("text", "label", "paragraph", "document", "heading"):
             try:
                 t = acc.get_text_iface() or acc
                 name = "«" + Atspi.Text.get_text(t, 0, 60) + "»"
@@ -118,9 +118,21 @@ def main():
     if out.strip():
         print("app output:", out.strip())
     # Anything the keyboard reaches must have a name. GTK's own drop-down choices had
-    # none: the screen reader said only "list item".
-    unnamed = [line for line in log if "focus →" in line and
-               re.search(r"→ [a-z ]+:\s*(\[|$)", line.strip())]
+    # none: the screen reader said only "list item". One exception: WebKit reports a
+    # transient unnamed "panel" container as focus enters the web document, and Linda
+    # passes straight through it to the paragraph text that follows; that container is
+    # not a control and cannot take an accessible name in GTK, so it only counts when
+    # nothing readable follows it.
+    focus_lines = [line for line in log if "focus →" in line]
+    unnamed = []
+    for i, line in enumerate(focus_lines):
+        if not re.search(r"→ [a-z ]+:\s*(\[|$)", line.strip()):
+            continue
+        if line.strip().endswith("panel:") and i + 1 < len(focus_lines) and (
+                "«" in focus_lines[i + 1] or not re.search(
+                    r"→ [a-z ]+:\s*(\[|$)", focus_lines[i + 1].strip())):
+            continue
+        unnamed.append(line)
     for line in unnamed:
         print("FAIL nothing to read:", line.strip())
     chosen = [line for line in log if "toggle button: Account type" in line]

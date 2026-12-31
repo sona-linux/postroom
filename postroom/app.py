@@ -12,6 +12,7 @@ from gi.repository import Gio, Gtk  # noqa: E402
 
 from .config import APP_ID, APP_NAME, Config, cache_dir, config_dir  # noqa: E402
 from .drafts import DraftStore
+from .rules_store import RulesConfigStore, RulesStateStore
 from .store import Store  # noqa: E402
 from .ui.common import install_css, standalone_window  # noqa: E402
 
@@ -43,14 +44,28 @@ ACCELS = {
 }
 
 
-def _menu(sections):
+def _menu(sections, submenus=None):
     menu = Gio.Menu()
     for section in sections:
         sec = Gio.Menu()
         for label, action in section:
             sec.append(label, action)
         menu.append_section(None, sec)
+    for label, sub in (submenus or ()):
+        sec = Gio.Menu()
+        sec.append_submenu(label, sub)
+        menu.append_section(None, sec)
     return menu
+
+
+RULES_MENU_ITEMS = [
+    ("_Create Rule…", "win.create-rule"),
+    ("Always Move Messages _From This Sender…", "win.always-move-sender"),
+    ("Always Move Messages Sent _To…", "win.always-move-recipient"),
+    ("_Explain Rules for This Message…", "win.explain-rules"),
+    ("_Run Rules Now…", "win.run-rules-now"),
+    ("_Manage Rules and Alerts…", "win.manage-rules"),
+]
 
 
 MESSAGE_SECTIONS = [
@@ -86,6 +101,28 @@ class PostroomApp(Gtk.Application):
         self.cfg = Config.load()
         self.store = Store(cache_dir() / "cache.db")
         self.drafts = DraftStore(config_dir() / "drafts.db")
+        self.rules_cfg = RulesConfigStore(config_dir() / "rules.json")
+        self.rules_state = RulesStateStore(config_dir() / "rules_state.db")
+
+    def rebuild_rules_submenu(self, sender_addr: str = "", recipient_addr: str = "") -> None:
+        if not hasattr(self, "rules_submenu_models"):
+            return
+        from_lbl = (f"Always Move Messages _From {sender_addr}…"
+                    if sender_addr else "Always Move Messages _From This Sender…")
+        to_lbl = (f"Always Move Messages Sent _To {recipient_addr}…"
+                  if recipient_addr else "Always Move Messages Sent _To…")
+        items = [
+            ("_Create Rule…", "win.create-rule"),
+            (from_lbl, "win.always-move-sender"),
+            (to_lbl, "win.always-move-recipient"),
+            ("_Explain Rules for This Message…", "win.explain-rules"),
+            ("_Run Rules Now…", "win.run-rules-now"),
+            ("_Manage Rules and Alerts…", "win.manage-rules"),
+        ]
+        for sub in self.rules_submenu_models:
+            sub.remove_all()
+            for lbl, act in items:
+                sub.append(lbl, act)
 
     def do_startup(self):
         Gtk.Application.do_startup(self)
@@ -97,7 +134,12 @@ class PostroomApp(Gtk.Application):
             a.connect("activate", lambda _a, _p, fn=fn: fn())
             self.add_action(a)
 
-        self.message_menu_model = _menu(MESSAGE_SECTIONS)
+        ctx_rules_sub = Gio.Menu()
+        bar_rules_sub = Gio.Menu()
+        self.rules_submenu_models = [ctx_rules_sub, bar_rules_sub]
+        self.rebuild_rules_submenu()
+
+        self.message_menu_model = _menu(MESSAGE_SECTIONS, [("R_ules", ctx_rules_sub)])
         bar = Gio.Menu()
         bar.append_submenu("_File", _menu([
             [("_New Message", "win.compose"), ("_Saved Drafts…", "win.saved-drafts"),
@@ -105,11 +147,14 @@ class PostroomApp(Gtk.Application):
             [("_Add Account…", "win.add-account"), ("_Edit Account…", "win.edit-account"),
              ("_Remove Account…", "win.remove-account")],
             [("Update _Contacts from Google", "win.update-contacts")],
+            [("_Outbox…", "win.outbox"),
+             ("_Manage Rules and Alerts…", "win.manage-rules")],
             [("_Quit", "app.quit")]]))
-        bar.append_submenu("_Message", _menu(MESSAGE_SECTIONS))
+        bar.append_submenu("_Message", _menu(MESSAGE_SECTIONS, [("R_ules", bar_rules_sub)]))
         view = _menu([
             [("_Check for Mail", "win.refresh"), ("_Load Older Messages", "win.load-older")],
             [("_Find Messages…", "win.search"), ("Clear S_earch", "win.clear-search")],
+            [("New Item _Alerts…", "win.new-item-alerts")],
             [("_Group into Conversations", "win.conversations")],
             [("HTML _View (off for Text Only)", "win.prefer-html"),
              ("Load _Remote Images in HTML", "win.remote-images"),

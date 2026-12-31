@@ -201,6 +201,7 @@ class ImapClient:
         self.caps: set[str] = set()
         self.selected: str | None = None
         self.last_used = 0.0
+        self.last_copyuid: dict[int, int] = {}
 
     # -- connection -------------------------------------------------------------------------
     def connect(self) -> None:
@@ -447,6 +448,50 @@ class ImapClient:
                 return lit
         raise MessageGone("The message is no longer on the server.")
 
+    def fetch_full_headers(self, folder: str, uid: int) -> bytes:
+        """Fetch the full RFC 5322 header block without changing \\Seen state."""
+        c = self._c()
+        self.ensure_selected(folder)
+        data = self._ok(c.uid("FETCH", str(uid), "(BODY.PEEK[HEADER])"), "Fetching headers")
+        for _meta, lit in iter_fetch(data):
+            if lit is not None:
+                return lit
+        raise MessageGone("The message is no longer on the server.")
+
+    def create_folder(self, name: str, parent: str = "", delimiter: str = "/") -> str:
+        """Create a folder on the server and return its raw IMAP path."""
+        clean = (name or "").strip()
+        if not clean or any(ch in clean for ch in "\r\n\x00"):
+            raise ImapError("Enter a valid folder name.")
+        encoded_leaf = utf7.encode(clean)
+        raw_path = f"{parent}{delimiter}{encoded_leaf}" if parent else encoded_leaf
+        self._ok(self._c().create(quote(raw_path)), f"Creating folder {clean}")
+        return raw_path
+
+    def _capture_copyuid(self) -> dict[int, int]:
+        mapping: dict[int, int] = {}
+        c = self.conn
+        if c is None:
+            return mapping
+        raw_list = c.untagged_responses.pop("COPYUID", [])
+        for entry in raw_list:
+            text = entry.decode("ascii", "replace") if isinstance(entry, bytes) else str(entry)
+            parts = text.split()
+            if len(parts) >= 3:
+                src_uids = _expand_uid_set(parts[1])
+                dst_uids = _expand_uid_set(parts[2])
+                if len(src_uids) == len(dst_uids):
+                    mapping.update(zip(src_uids, dst_uids))
+        self.last_copyuid = mapping
+        return mapping
+
+    def copy(self, folder: str, uids: list[int], dest: str) -> dict[int, int]:
+        c = self._c()
+        self.ensure_selected(folder)
+        c.untagged_responses.pop("COPYUID", None)
+        self._ok(c.uid("COPY", uid_set(uids), quote(dest)), "Copying")
+        return self._capture_copyuid()
+
     def set_flags(self, folder: str, uids: list[int], flags: str, add: bool) -> None:
         c = self._c()
         self.ensure_selected(folder)
@@ -456,14 +501,17 @@ class ImapClient:
     def move(self, folder: str, uids: list[int], dest: str) -> None:
         c = self._c()
         self.ensure_selected(folder)
+        c.untagged_responses.pop("COPYUID", None)
         s = uid_set(uids)
         if "MOVE" in self.caps:
             self._ok(c.uid("MOVE", s, quote(dest)), "Moving")
+            self._capture_copyuid()
         else:
             if "UIDPLUS" not in self.caps:
                 raise ImapError("This server cannot safely move individual messages. "
                                 "MOVE or UIDPLUS support is required.")
             self._ok(c.uid("COPY", s, quote(dest)), "Copying")
+            self._capture_copyuid()
             self._ok(c.uid("STORE", s, "+FLAGS.SILENT", "(\\Deleted)"), "Deleting")
             self._expunge(s)
 
@@ -504,3 +552,20 @@ def uid_set(uids) -> str:
     if start is not None:
         parts.append(f"{start}:{prev}" if start != prev else str(start))
     return ",".join(parts)
+
+
+def _expand_uid_set(spec: str) -> list[int]:
+    out: list[int] = []
+    for part in (spec or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if ":" in part:
+            a, b = part.split(":", 1)
+            if a.isdigit() and b.isdigit():
+                lo, hi = sorted((int(a), int(b)))
+                if hi - lo <= 10000:
+                    out.extend(range(lo, hi + 1))
+        elif part.isdigit():
+            out.append(int(part))
+    return out

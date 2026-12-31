@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import mimetypes
+import time
 from dataclasses import replace
 
 from gi.repository import Gdk, GLib, Gtk
@@ -14,13 +15,15 @@ from .completion import AddressCompleter
 
 
 class ComposeWindow(Gtk.Window):
-    def __init__(self, main, account: Account, draft: sending.Draft):
+    def __init__(self, main, account: Account, draft: sending.Draft, outbox_original_due: float = 0.0):
         super().__init__(default_width=760, default_height=600)
         self.main = main
         self.accounts = list(main.cfg.accounts)
         self.draft = draft
+        self.outbox_original_due = outbox_original_due
         self.sent = False
         self._discard_prompt = None
+        self._rules_prompt = None
         # A send that has had no answer for SEND_PATIENCE seconds: the window
         # may then be closed and Postroom quit (see _send_stalled_now).
         self.send_stalled = False
@@ -274,7 +277,7 @@ class ComposeWindow(Gtk.Window):
         self.main.composers.pop(self.draft.id, None)
         self.main.present()
 
-    def send(self, confirmed=False):
+    def send(self, confirmed=False, rules_confirmed=False):
         if not self.send_btn.get_sensitive():
             return
         if self.draft.delivery_state == "uncertain" and not confirmed:
@@ -297,11 +300,106 @@ class ComposeWindow(Gtk.Window):
         sess = self.main.sessions.get(acct.id)
         if sess is None:
             return self._say("That account isn't ready yet.", True)
-        # Allocate the message ID before persisting the sending marker.
+
+        # Evaluate outgoing mail rules once at actual Send (never on draft saves or retries).
+        rules_cfg = getattr(self.main.app, "rules_cfg", None)
+        rules_state = getattr(self.main.app, "rules_state", None)
+        out_plan = None
+        if (rules_cfg is not None and not draft.rule_generated and
+                not draft.rule_plan_applied and draft.delivery_state not in ("partial", "uncertain")):
+            from .. import rule_engine
+            from ..rules import DIRECTION_OUTGOING
+            out_rules = rules_cfg.rules_for(acct.id, DIRECTION_OUTGOING)
+            if any(r.enabled for r in out_rules):
+                known_contacts = {}
+                with self.main.store.lock:
+                    for em, src in self.main.store.db.execute("SELECT email, source FROM contacts").fetchall():
+                        known_contacts[str(em).casefold()] = str(src)
+                out_plan = rule_engine.plan_outgoing_rules(
+                    account=acct,
+                    draft=draft,
+                    rules=out_rules,
+                    folders=sess.folders or self.main.store.load_folders(acct.id) or [],
+                    known_contacts=known_contacts,
+                    contact_groups={g.id: g for g in rules_cfg.groups},
+                    current_machine_id=rules_cfg.machine_id,
+                )
+                if out_plan.blocking_error:
+                    return self._say(out_plan.blocking_error, True)
+                if out_plan.needs_disclosure and not rules_confirmed:
+                    if self._rules_prompt:
+                        self._rules_prompt.present()
+                        return
+                    action_lbl = "_Schedule in Outbox" if out_plan.delay_minutes > 0 else "_Apply and Send"
+                    self._rules_prompt = confirm(
+                        self,
+                        "Outgoing mail rules apply to this message",
+                        out_plan.disclosure_text() + ". Proceed?",
+                        "_Back to Message",
+                        action_lbl,
+                        lambda: self.send(confirmed=confirmed, rules_confirmed=True),
+                    )
+                    self._rules_prompt.connect("close-request", lambda *_: setattr(self, "_rules_prompt", None))
+                    return
+                draft = rule_engine.apply_outgoing_plan_to_draft(draft, out_plan)
+                if draft.cc != self.cc.get_text():
+                    self.cc.set_text(draft.cc)
+
+        # Allocate the message ID before persisting the sending/scheduled marker.
         try:
             sending.build(acct, draft)
         except (ValueError, TypeError):
             return self._say("Check the recipient and subject fields for invalid characters.", True)
+
+        # Handle delayed delivery via persistent Outbox:
+        delay_due = 0.0
+        if self.outbox_original_due > time.time():
+            delay_due = self.outbox_original_due
+        elif out_plan is not None and out_plan.delay_minutes > 0 and self.outbox_original_due == 0.0:
+            delay_due = time.time() + out_plan.delay_minutes * 60.0
+
+        if delay_due > time.time() and rules_state is not None:
+            draft.delivery_state = "scheduled"
+            try:
+                self.draft_store.save(acct.id, draft, self.body.get_buffer().props.cursor_position)
+                rules_state.schedule_outbox(
+                    draft.id, acct.id, delay_due,
+                    out_plan.to_dict() if out_plan else {},
+                    original_due_ts=self.outbox_original_due or delay_due,
+                )
+                if out_plan:
+                    for rname in out_plan.matched_rule_names:
+                        rules_state.add_history(
+                            account=acct.id, rule_id="outgoing", rule_name=rname,
+                            direction="outgoing", folder="OUTBOX", uid=0,
+                            message_label=f"To {draft.to}: {draft.subject or '(no subject)'}",
+                            outcome="scheduled",
+                            explanation=out_plan.disclosure_text(),
+                        )
+            except Exception:
+                return self._say("Could not schedule this message in the Outbox. It has not been sent.", True)
+            self.draft = draft
+            self.sent = True
+            when_str = time.strftime("%-I:%M %p", time.localtime(delay_due))
+            self.main.say(
+                f"Scheduled in Outbox for {when_str} (Postroom must stay open to send). "
+                "Use File, Outbox to Edit, Send Now, or Cancel Send."
+            )
+            self.destroy()
+            return
+
+        if out_plan is not None and rules_state is not None and out_plan.matched_rule_names:
+            for ev in out_plan.evaluations:
+                if ev.status == "matched":
+                    rules_state.record_rule_match(ev.rule_id)
+                    rules_state.add_history(
+                        account=acct.id, rule_id=ev.rule_id, rule_name=ev.rule_name,
+                        direction="outgoing", folder="OUTBOX", uid=0,
+                        message_label=f"To {draft.to}: {draft.subject or '(no subject)'}",
+                        outcome="matched",
+                        explanation=out_plan.disclosure_text() or "Outgoing rule applied.",
+                    )
+
         draft.delivery_state = "sending"
         try:
             self.draft_store.save(acct.id, draft, self.body.get_buffer().props.cursor_position)

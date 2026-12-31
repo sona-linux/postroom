@@ -9,7 +9,7 @@ import concurrent.futures
 import logging
 import time
 import weakref
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from gi.repository import GLib
 
@@ -31,6 +31,11 @@ class SyncResult:
     new: list[Message]
     changed: bool
     first: bool = False   # the folder had nothing cached: everything in `new` is old mail
+    suppressed_uids: set[int] = field(default_factory=set)
+    rule_sounds: list[str] = field(default_factory=list)
+    rule_notifications: list[tuple[str, str]] = field(default_factory=list)
+    rule_alerts_added: int = 0
+    rule_errors: list[str] = field(default_factory=list)
 
 
 #: Told about a mistake in Postroom itself that nothing else will report (set by the
@@ -65,16 +70,21 @@ _sessions: "weakref.WeakSet[AccountSession]" = weakref.WeakSet()
 class AccountSession:
     #: Jobs that change something on the server. Once you have been told "Deleted", these
     #: are carried out even if you quit straight away; only jobs that merely read are dropped.
-    WRITES = {"set_flag", "move", "delete_forever", "send", "file_sent_copy"}
+    WRITES = {"set_flag", "move", "copy_messages", "create_folder", "delete_forever",
+              "send", "file_sent_copy", "apply_manual_rules", "undo_manual_rules"}
     #: How long queued changes may still start after closing, in seconds.
     CLOSING_TIME = 60
     #: How long to wait for the server's goodbye after that. It is only a courtesy.
     GOODBYE_TIME = 2
 
-    def __init__(self, account: Account, store: Store, draft_store=None):
+    def __init__(self, account: Account, store: Store, draft_store=None,
+                 rules_cfg=None, rules_state=None, settings=None):
         self.account = account
         self.store = store
         self.draft_store = draft_store
+        self.rules_cfg = rules_cfg
+        self.rules_state = rules_state
+        self.settings = settings
         self.client: ImapClient | None = None
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=1,
                                                           thread_name_prefix=f"imap-{account.name}")
@@ -141,7 +151,18 @@ class AccountSession:
         folders = self._run(lambda c: c.list_folders())
         self.store.save_folders(self.account.id, folders)
         self.folders = folders
+        if self.rules_cfg is not None:
+            valid_paths = {f.path for f in folders if f.selectable}
+            self.rules_cfg.mark_missing_folders(self.account.id, valid_paths)
         return folders
+
+    def create_folder(self, name: str, parent: str = "") -> list[Folder]:
+        delim = next((f.delimiter for f in self.folders if f.delimiter), "/") or "/"
+        self._run(lambda c: c.create_folder(name, parent, delim), retry=False)
+        return self.list_folders()
+
+    def copy_messages(self, path: str, uids: list[int], dest: str) -> dict[int, int]:
+        return self._run(lambda c: c.copy(path, uids, dest), retry=False)
 
     def folder_counts(self, paths: list[str]) -> dict[str, tuple[int, int]]:
         out = {}
@@ -157,11 +178,14 @@ class AccountSession:
 
         def op(c: ImapClient) -> SyncResult:
             exists, uidvalidity = c.select(path)
-            if self.store.uidvalidity(acct, path) != uidvalidity:
+            uv_changed = self.store.uidvalidity(acct, path) != uidvalidity
+            if uv_changed:
                 self.store.reset_folder(acct, path, uidvalidity)
             cached = self.store.uids(acct, path)
             if exists == 0:
                 self.store.delete(acct, path, cached)
+                if self.rules_state is not None:
+                    self.rules_state.set_baseline(acct, path, uidvalidity, 0)
                 return SyncResult([], bool(cached))
             changed = False
             if not cached:
@@ -179,8 +203,282 @@ class AccountSession:
             self.store.upsert(new)
             self.store.trim(acct, path, max(WINDOW, int(self.store.meta(f"history:{acct}:{path}") or 0)))
             self._harvest(path, new)
-            return SyncResult(new, changed or bool(new), first=not cached)
+            res = SyncResult(list(new), changed or bool(new), first=not cached)
+            self._process_incoming_rules(c, path, uidvalidity, cached, new, res)
+            return res
         return self._run(op)
+
+    def _is_inbox_folder(self, path: str) -> bool:
+        if path.upper() == "INBOX":
+            return True
+        folders = self.folders or self.store.load_folders(self.account.id) or []
+        return any(f.path == path and f.special == "inbox" for f in folders)
+
+    def _send_rule_message(self, acct: Account, msg, envelope_recipients: list[str]) -> sending.SendResult:
+        pw = credentials.secret(acct)
+        return sending.send(acct, pw, msg, to_addrs=envelope_recipients)
+
+    def _process_incoming_rules(
+        self,
+        c: ImapClient,
+        path: str,
+        uidvalidity: int,
+        prev_cached_uids: list[int],
+        new_msgs: list[Message],
+        res: SyncResult,
+    ) -> None:
+        if self.rules_cfg is None or self.rules_state is None:
+            return
+        acct = self.account.id
+
+        def remember_passed_over(msgs) -> None:
+            # Mail the rules pass over must still be remembered by content
+            # fingerprint. If it is later moved out and back in it gets a
+            # new UID above the baseline, and without a fingerprint record
+            # the rules would act on it as if it were brand new.
+            self.rules_state.mark_seen_fingerprints(
+                acct, path,
+                [self.rules_state.echo_fingerprint(m.message_id, m.subject, m.from_addr, m.size)
+                 for m in msgs])
+
+        # Baseline management: never replay historical mail on initial sync, re-add, or cache rebuild.
+        baseline = self.rules_state.baseline(acct, path, uidvalidity)
+        if baseline is None and not prev_cached_uids:
+            # No baseline was ever recorded for this folder: this is its first
+            # sync, so everything visible is historical mail. Record the
+            # baseline and run nothing. An EMPTY CACHE ALONE is not a first
+            # sync: when a baseline exists (for example 0, recorded while the
+            # folder was empty, or any value surviving a cache rebuild) the
+            # mail above it is new and must be evaluated below.
+            max_uid = max((m.uid for m in new_msgs), default=0)
+            remember_passed_over(new_msgs)
+            self.rules_state.set_baseline(acct, path, uidvalidity, max_uid)
+            return
+        if baseline is None:
+            # Existing installation upgraded with rules: treat pre-existing cached mail as baseline,
+            # while genuine deliveries arriving above prev_cached_uids[-1] ARE processed!
+            baseline = prev_cached_uids[-1]
+            self.rules_state.set_baseline(acct, path, uidvalidity, baseline)
+            cached_uids = set(prev_cached_uids)
+            remember_passed_over(
+                [m for m in self.store.messages(acct, path) if m.uid in cached_uids])
+
+        new_top = max([baseline] + [m.uid for m in new_msgs])
+        if not self._is_inbox_folder(path):
+            self.rules_state.set_baseline(acct, path, uidvalidity, new_top)
+            return
+
+        from . import background, rule_engine
+        from .config import Settings
+        from .rules import DIRECTION_INCOMING
+
+        active_rules = [r for r in self.rules_cfg.rules_for(acct, DIRECTION_INCOMING) if r.enabled]
+        due_pending_uids = self.rules_state.due_pending(acct, path, uidvalidity)
+        if not active_rules and not due_pending_uids:
+            # No rule is on: the new mail is passed over, but remembered by
+            # fingerprint, so turning a rule on later does not make this
+            # mail fair game if it leaves and comes back under a new UID.
+            remember_passed_over([m for m in new_msgs if m.uid > baseline])
+            self.rules_state.set_baseline(acct, path, uidvalidity, new_top)
+            return
+
+        candidates: list[Message] = [
+            m for m in new_msgs
+            if m.uid > baseline and not self.rules_state.is_processed(acct, path, uidvalidity, m.uid)
+        ]
+        # Re-evaluate any deferred messages whose body/headers were previously unavailable
+        if due_pending_uids:
+            existing_by_uid = {m.uid: m for m in self.store.messages(acct, path)}
+            seen_cand_uids = {m.uid for m in candidates}
+            for puid in due_pending_uids:
+                if puid not in seen_cand_uids:
+                    pm = existing_by_uid.get(puid)
+                    if pm is None:
+                        fetched = c.fetch_headers(path, str(puid), by_uid=True)
+                        pm = fetched[0] if fetched else None
+                    if pm is not None:
+                        candidates.append(pm)
+                    else:
+                        self.rules_state.clear_pending(acct, path, uidvalidity, puid)
+
+        self.rules_state.set_baseline(acct, path, uidvalidity, new_top)
+        if not candidates or not active_rules:
+            return
+
+        folders = self.folders or self.store.load_folders(acct) or []
+        if not folders:
+            try:
+                folders = c.list_folders()
+                self.store.save_folders(acct, folders)
+                self.folders = folders
+            except Exception:  # noqa: BLE001
+                folders = []
+
+        known_contacts: dict[str, str] = {}
+        with self.store.lock:
+            for em, src in self.store.db.execute("SELECT email, source FROM contacts").fetchall():
+                known_contacts[str(em).casefold()] = str(src)
+        groups = {g.id: g for g in self.rules_cfg.groups}
+        settings = self.settings or Settings()
+        quiet = background.do_not_disturb(None)
+
+        for m in sorted(candidates, key=lambda x: x.uid):
+            fp = self.rules_state.echo_fingerprint(m.message_id, m.subject, m.from_addr, m.size)
+            if self.rules_state.is_echo(acct, path, fp):
+                self.rules_state.mark_processed(acct, path, uidvalidity, m.uid)
+                res.suppressed_uids.add(m.uid)
+                continue
+            if self.rules_state.was_handled_fingerprint(acct, path, fp):
+                # Rules already finished with this message in this folder once.
+                # It is back under a NEW UID (the user, or another client, moved
+                # it out and back), which the UID-keyed processed record cannot
+                # recognise; the content fingerprint can. Never run the rules
+                # on it a second time.
+                self.rules_state.mark_processed(acct, path, uidvalidity, m.uid)
+                res.suppressed_uids.add(m.uid)
+                continue
+            try:
+                cats, fup, _imp = self.rules_state.get_message_meta(acct, path, m.uid)
+                cached_body = self.store.body(acct, path, m.uid)
+                raw_holder: list[bytes | None] = [cached_body]
+                hdr_holder: list[bytes | None] = [None]
+
+                def _fetch_hdr(msg=m, hh=hdr_holder):
+                    if hh[0] is None:
+                        hh[0] = c.fetch_full_headers(path, msg.uid)
+                    return hh[0]
+
+                def _fetch_body(msg=m, rh=raw_holder):
+                    if rh[0] is None:
+                        rh[0] = c.fetch_body(path, msg.uid)
+                        self.store.save_body(acct, path, msg.uid, rh[0])
+                    return rh[0]
+
+                plan = rule_engine.plan_message_rules(
+                    account=self.account,
+                    message=m,
+                    rules=active_rules,
+                    direction=DIRECTION_INCOMING,
+                    folders=folders,
+                    known_contacts=known_contacts,
+                    contact_groups=groups,
+                    initial_categories=cats,
+                    initial_followup=fup,
+                    current_machine_id=self.rules_cfg.machine_id,
+                    raw_message=cached_body,
+                    fetch_headers_fn=_fetch_hdr,
+                    fetch_body_fn=_fetch_body,
+                )
+                outcome = rule_engine.execute_incoming_plan(
+                    account=self.account,
+                    settings=settings,
+                    plan=plan,
+                    rules_cfg=self.rules_cfg,
+                    rules_state=self.rules_state,
+                    imap_client=c,
+                    cache_store=self.store,
+                    uidvalidity=uidvalidity,
+                    send_fn=self._send_rule_message,
+                    quiet_hours=quiet,
+                    source_folder_special="inbox",
+                    raw_body_cache=raw_holder,
+                )
+                if not outcome.pending:
+                    self.rules_state.mark_processed(acct, path, uidvalidity, m.uid)
+                    self.rules_state.mark_handled_fingerprint(acct, path, fp)
+                if outcome.changed:
+                    res.changed = True
+                if outcome.moved_or_deleted:
+                    res.new = [x for x in res.new if x.uid != m.uid]
+                    res.suppressed_uids.add(m.uid)
+                elif outcome.suppress_standard_notification or m.seen:
+                    res.suppressed_uids.add(m.uid)
+                res.rule_sounds.extend(outcome.sounds_to_play)
+                res.rule_notifications.extend(outcome.desktop_notifications)
+                res.rule_alerts_added += outcome.custom_alerts_added
+                res.rule_errors.extend(outcome.errors)
+            except Exception as e:  # noqa: BLE001 - one broken rule/message never crashes sync!
+                log.exception("rule evaluation on %s uid %s failed", path, m.uid)
+                res.rule_errors.append(str(e))
+
+    def run_manual_rules(
+        self,
+        *,
+        selected_rules,
+        target_folder: str,
+        include_subfolders: bool,
+        read_filter: str,
+        since_date: str = "",
+        before_date: str = "",
+        selected_messages: list[Message] | None = None,
+        preview: bool = True,
+        allow_dangerous: set[str] | None = None,
+        expected_revisions: dict[str, int] | None = None,
+        cancel_event=None,
+        progress_cb=None,
+    ):
+        from . import rule_engine
+        from .config import Settings
+
+        def op(c: ImapClient):
+            folders = self.folders or self.store.load_folders(self.account.id) or c.list_folders()
+
+            def _list_folder_msgs(fpath: str) -> list[Message]:
+                if cancel_event is not None and cancel_event.is_set():
+                    return []
+                exists, uv = c.select(fpath, readonly=preview)
+                if exists == 0:
+                    return []
+                # Page through large folders safely in chunks of 500
+                all_msgs: list[Message] = []
+                step = 500
+                for start in range(1, exists + 1, step):
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    end = min(exists, start + step - 1)
+                    all_msgs.extend(c.fetch_headers(fpath, f"{start}:{end}", by_uid=False))
+                return all_msgs
+
+            candidates = rule_engine.collect_manual_candidates(
+                account=self.account,
+                folders=folders,
+                target_folder=target_folder,
+                include_subfolders=include_subfolders,
+                read_filter=read_filter,
+                since_date=since_date,
+                before_date=before_date,
+                selected_messages=selected_messages,
+                list_folder_messages_fn=_list_folder_msgs,
+            )
+            return rule_engine.run_rules_on_messages(
+                account=self.account,
+                settings=self.settings or Settings(),
+                selected_rules=selected_rules,
+                candidates=candidates,
+                folders=folders,
+                rules_cfg=self.rules_cfg,
+                rules_state=self.rules_state,
+                cache_store=self.store,
+                imap_client=c,
+                send_fn=self._send_rule_message if not preview else None,
+                preview=preview,
+                allow_dangerous=allow_dangerous,
+                expected_revisions=expected_revisions,
+                cancel_event=cancel_event,
+                progress_cb=progress_cb,
+            )
+        return self._run(op, retry=preview)
+
+    def apply_manual_rules(self, **kwargs):
+        kwargs["preview"] = False
+        return self.run_manual_rules(**kwargs)
+
+    def undo_manual_rules(self, records: list[dict]):
+        from . import rule_engine
+        return self._run(
+            lambda c: rule_engine.undo_execution_records(records, c, self.store, self.rules_state),
+            retry=False,
+        )
 
     def load_older(self, path: str, limit=500):
         acct = self.account.id
@@ -307,8 +605,18 @@ class AccountSession:
         except credentials.CredentialError as e:
             raise sending.SendError(str(e)) from e
         msg = sending.build(self.account, draft)
+        all_envelope = (
+            draft.pending_recipients
+            if draft.pending_recipients is not None
+            else list(dict.fromkeys(a for _, a in sending._addresses(
+                ",".join([draft.to, draft.cc, getattr(draft, "bcc", "")])
+            )))
+        )
         try:
-            result = sending.send(self.account, pw, msg, to_addrs=draft.pending_recipients)
+            if getattr(draft, "request_delivery_receipt", False):
+                result = sending.send(self.account, pw, msg, to_addrs=all_envelope, request_dsn=True)
+            else:
+                result = sending.send(self.account, pw, msg, to_addrs=all_envelope)
         except sending.DeliveryUncertain:
             draft.delivery_state = "uncertain"
             if self.draft_store:
@@ -318,7 +626,7 @@ class AccountSession:
                     log.exception("saving uncertain delivery state failed")
             raise
         if result is None:  # compatibility with simple test transports
-            result = sending.SendResult([a for _, a in sending._addresses(draft.to + "," + draft.cc)])
+            result = sending.SendResult(all_envelope)
         raw = msg.as_bytes()
         draft.pending_recipients = result.refused or []
         draft.delivery_state = "partial" if result.refused else "sent"
@@ -326,6 +634,8 @@ class AccountSession:
             refused = {a.casefold() for a in result.refused}
             draft.to = sending._fmt([(n, a) for n, a in sending._addresses(draft.to) if a.casefold() in refused])
             draft.cc = sending._fmt([(n, a) for n, a in sending._addresses(draft.cc) if a.casefold() in refused])
+            if getattr(draft, "bcc", ""):
+                draft.bcc = sending._fmt([(n, a) for n, a in sending._addresses(draft.bcc) if a.casefold() in refused])
         if self.draft_store:
             try:
                 self.draft_store.accepted(self.account.id, draft, raw, result.accepted)
@@ -369,6 +679,15 @@ class AccountSession:
                 self._run(lambda c: c.set_flags(folder, [uid], "\\Answered", True))
             except Exception:
                 log.exception("marking answered failed")
+        for extra_dest in getattr(draft, "copy_sent_folders", ()) or ():
+            try:
+                if self.rules_state is not None:
+                    fp = self.rules_state.echo_fingerprint(draft.message_id, draft.subject, self.account.email, len(raw))
+                    self.rules_state.record_echo(self.account.id, extra_dest, fp)
+                self._run(lambda c, d=extra_dest: c.append(d, raw), retry=False)
+            except Exception:
+                log.exception("copying sent message to %s failed", extra_dest)
+                warning += f" Mail was accepted, but copying it to '{extra_dest}' could not be confirmed."
         return warning.strip()
 
 

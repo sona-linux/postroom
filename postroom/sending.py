@@ -46,6 +46,17 @@ class Draft:
     message_id: str = ""
     delivery_state: str = "draft"
     pending_recipients: list[str] | None = None
+    # Outgoing mail rule fields (backward-compatible defaults):
+    bcc: str = ""
+    importance: str = "normal"
+    sensitivity: str = "normal"
+    request_delivery_receipt: bool = False
+    request_read_receipt: bool = False
+    categories: list[str] = field(default_factory=list)
+    extra_headers: dict[str, str] = field(default_factory=dict)
+    copy_sent_folders: list[str] = field(default_factory=list)
+    rule_generated: bool = False
+    rule_plan_applied: bool = False
 
 
 def from_mailto(link: str) -> Draft | None:
@@ -164,9 +175,9 @@ def forward(pm: ParsedMessage) -> Draft:
 
 def validate(draft: Draft) -> str | None:
     """Return a problem to tell the user about, or None if the draft can be sent."""
-    if any("\r" in value or "\n" in value for value in (draft.to, draft.cc, draft.subject)):
+    if any("\r" in value or "\n" in value for value in (draft.to, draft.cc, draft.bcc, draft.subject)):
         return "Recipient and subject fields must each be on one line."
-    recipients = _addresses(draft.to) + _addresses(draft.cc)
+    recipients = _addresses(draft.to) + _addresses(draft.cc) + _addresses(draft.bcc)
     if not recipients:
         return "Add at least one recipient in To or Cc."
     bad = [a for _, a in recipients if "@" not in a or a.startswith("@") or a.endswith("@")]
@@ -176,11 +187,16 @@ def validate(draft: Draft) -> str | None:
 
 
 def build(account: Account, draft: Draft) -> EmailMessage:
+    import email
+    from email import policy
     msg = EmailMessage()
-    msg["From"] = formataddr((account.full_name, account.email))
-    msg["To"] = _fmt(_addresses(draft.to))
+    from_formatted = formataddr((account.full_name, account.email))
+    msg["From"] = from_formatted
+    if draft.to.strip():
+        msg["To"] = _fmt(_addresses(draft.to))
     if draft.cc.strip():
         msg["Cc"] = _fmt(_addresses(draft.cc))
+    # Bcc is NEVER added to message headers so Bcc recipients are never disclosed.
     msg["Subject"] = draft.subject
     msg["Date"] = formatdate(localtime=True)
     if not draft.message_id:
@@ -190,12 +206,40 @@ def build(account: Account, draft: Draft) -> EmailMessage:
         msg["In-Reply-To"] = draft.in_reply_to
     if draft.references:
         msg["References"] = draft.references
+    if draft.importance in ("high", "low"):
+        msg["Importance"] = draft.importance
+        msg["X-Priority"] = "1" if draft.importance == "high" else "5"
+    if draft.sensitivity in ("personal", "private", "company-confidential"):
+        sens_map = {"personal": "Personal", "private": "Private",
+                    "company-confidential": "Company-Confidential"}
+        msg["Sensitivity"] = sens_map[draft.sensitivity]
+    if draft.request_read_receipt:
+        msg["Disposition-Notification-To"] = from_formatted
+    if draft.request_delivery_receipt:
+        msg["Return-Receipt-To"] = from_formatted
+    if draft.categories:
+        clean_cats = [c.replace("\r", "").replace("\n", "").strip()
+                      for c in draft.categories if c.strip()]
+        if clean_cats:
+            msg["Keywords"] = ", ".join(clean_cats)
+    for hk, hv in (draft.extra_headers or {}).items():
+        hk_clean = str(hk).strip()
+        hv_clean = str(hv).replace("\r", " ").replace("\n", " ").strip()
+        if hk_clean and ":" not in hk_clean and " " not in hk_clean and hv_clean:
+            if hk_clean in msg:
+                del msg[hk_clean]
+            msg[hk_clean] = hv_clean
     msg.set_content(draft.body)
     for att in draft.attachments:
         ctype = att.content_type or mimetypes.guess_type(att.filename)[0] or "application/octet-stream"
         maintype, _, subtype = ctype.partition("/")
         if ctype == "message/rfc822":
-            maintype, subtype = "application", "octet-stream"
+            try:
+                inner = email.message_from_bytes(att.data, policy=policy.default)
+                msg.add_attachment(inner, filename=att.filename)
+                continue
+            except Exception:  # noqa: BLE001
+                maintype, subtype = "application", "octet-stream"
         msg.add_attachment(att.data, maintype=maintype, subtype=subtype or "octet-stream",
                            filename=att.filename)
     return msg
@@ -206,7 +250,8 @@ _UNCERTAIN = ("Delivery could not be confirmed. Check Sent and ask the recipient
 
 
 def send(account: Account, password: str, msg: EmailMessage,
-         to_addrs: list[str] | None = None) -> SendResult:
+         to_addrs: list[str] | None = None,
+         request_dsn: bool = False) -> SendResult:
     """Send `msg`. `password` is the app password, or the access token for a browser
     sign-in account."""
     ctx = ssl.create_default_context()
@@ -231,7 +276,14 @@ def send(account: Account, password: str, msg: EmailMessage,
         else:
             server.login(account.login, password)
         delivering = True
-        refused = server.send_message(msg, to_addrs=recipients)
+        mail_opts: list[str] = []
+        rcpt_opts: list[str] = []
+        if request_dsn and hasattr(server, "has_extn") and server.has_extn("dsn"):
+            mail_opts = ["RET=HDRS"]
+            rcpt_opts = ["NOTIFY=SUCCESS,FAILURE"]
+        refused = server.send_message(msg, to_addrs=recipients,
+                                      mail_options=mail_opts, rcpt_options=rcpt_opts) if (mail_opts or rcpt_opts) \
+            else server.send_message(msg, to_addrs=recipients)
         rejected = {a.casefold() for a in refused}
         return SendResult([a for a in recipients if a.casefold() not in rejected], list(refused))
     except smtplib.SMTPAuthenticationError as e:
