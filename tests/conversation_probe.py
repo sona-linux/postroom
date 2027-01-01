@@ -1,4 +1,5 @@
 """Conversations in the real window: the message you are on stays the message you are on.
+And the menu bar, by Alt alone.
 
     xvfb-run -a dbus-run-session -- python3 -m tests.conversation_probe
 
@@ -118,6 +119,24 @@ def script(win):
         subprocess.run(["xdotool", "windowfocus", "--sync", wid], check=False)
     yield 300
     check("starts on the newest conversation", where(win).startswith("conversation of 3: Ann Lee"), where(win))
+
+    # Alt alone goes to the menus and Escape comes back; Alt as part of something else does not.
+    def in_bar():
+        f = win.get_focus()
+        return f is not None and f.is_ancestor(win.menubar)
+    yield from press("Alt_L")
+    check("Alt alone goes to the menu bar", in_bar())
+    yield from press("Down", "Escape")
+    check("Down opened the menu, Escape closed it", in_bar())
+    yield from press("Escape")
+    check("Escape goes back to the list", where(win).startswith("conversation of 3: Ann Lee"), where(win))
+    for other in ("F24", "Control_L", "Shift_L"):
+        subprocess.run(["xdotool", "keydown", "Alt_L", "key", other, "keyup", "Alt_L"], check=True)
+        yield 300
+        check(f"Alt with {other} does not", not in_bar())
+    yield from press("F10")
+    check("F10 as before", in_bar())
+    yield from press("Escape")
 
     # Each message of a conversation says which one it is.
     yield from press("Right", "Right")

@@ -170,7 +170,7 @@ adds one, and Escape dismisses the suggestions without closing the message.
 
 Tab and Shift+Tab move through the panes the way QuickMail does: Accounts, Folders,
 Messages, then the reading pane (attachments, then the message), and wrap around. Arrow keys
-move within a pane. The menu bar (F10 or Alt) and the status bar (Ctrl+9) are not Tab stops;
+move within a pane. The menu bar (Alt by itself, or F10) and the status bar (Ctrl+9) are not Tab stops;
 Escape on the menu bar returns to where you were. F6 and Shift+F6 move through all the panes,
 including the status bar. F1 lists every shortcut.
 
