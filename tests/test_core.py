@@ -121,6 +121,16 @@ class ThreadTests(unittest.TestCase):
         self.assertIn("2 messages, 1 unread", s)
         self.assertTrue(s.endswith("collapsed"))
 
+    def test_speech_inside_a_conversation(self):
+        now = time.time()
+        talk = [msg(1, "Lunch?", now - 120), msg(2, "Re: lunch?", now - 60, "Bob", seen=False),
+                msg(3, "Re: Lunch?", now, "Carol")]
+        when = threads.friendly_date(talk[1].date_ts)
+        self.assertEqual(threads.reply_speech(talk[1], talk), f"Unread, Bob, {when}, message 2 of 3")
+        self.assertIn("message 1 of 3", threads.reply_speech(talk[0], talk))
+        talk[0].subject = "Dinner instead"   # a mail service can put other subjects together
+        self.assertTrue(threads.reply_speech(talk[0], talk).endswith("message 1 of 3, Dinner instead"))
+
     def test_friendly_date(self):
         now = time.mktime((2026, 11, 7, 15, 0, 0, 0, 0, -1))
         self.assertEqual(threads.friendly_date(now - 3600, now), "2:00 PM")

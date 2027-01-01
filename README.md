@@ -174,9 +174,13 @@ move within a pane. The menu bar (F10 or Alt) and the status bar (Ctrl+9) are no
 Escape on the menu bar returns to where you were. F6 and Shift+F6 move through all the panes,
 including the status bar. F1 lists every shortcut.
 
-The message list groups mail into conversations. Right expands a conversation, Left
-collapses it or goes back to the conversation. Turn grouping off in the View menu. Type
-letters to jump to a sender. Messages are marked read when you open them, not when you
+The message list groups mail into conversations. Right expands a conversation, and Right
+again goes to its first message; Down goes through the rest, oldest first. Each one is read
+with its sender, its date and its place, like "Bob Stone, 2:00 PM, message 2 of 5", and
+Enter opens that one. Enter on the conversation itself opens its newest message, and Delete
+there deletes all of it. Left goes back to the conversation, and Left again collapses it.
+When mail comes in or goes, you stay on the message you were on. Turn grouping off in the
+View menu. Type letters to jump to a sender. Messages are marked read when you open them, not when you
 arrow past them.
 
 ## Keyboard shortcuts
@@ -331,6 +335,7 @@ python3 -m unittest tests.test_background_service                  # ...and all 
 python3 -m unittest tests.test_readiness tests.test_ui_guards       # drafts, sending, search, history and guards
 xvfb-run -a dbus-run-session -- python3 -m tests.completion_probe  # what To suggestions say
 xvfb-run -a dbus-run-session -- python3 -m tests.ui_smoke          # the window, on a hidden screen
+xvfb-run -a dbus-run-session -- python3 -m tests.conversation_probe # staying on one message of a conversation
 xvfb-run -a dbus-run-session -- python3 -m tests.menu_probe        # asserted real-key menu checks
 xvfb-run -a dbus-run-session -- python3 -m tests.a11y_probe        # what a screen reader is told
 xvfb-run -a dbus-run-session -- python3 -m tests.switch_probe      # the new-mail question and switch
