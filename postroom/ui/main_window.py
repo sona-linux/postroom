@@ -13,7 +13,7 @@ try:
 except (ImportError, ValueError):
     WebKit = None
 
-from .. import autostart, credentials, folder_tree, mime, passwords, sounds, threads
+from .. import autostart, credentials, folder_tree, mime, passwords, sounds, threads, webkit_sandbox
 from ..config import APP_NAME, Account, cache_dir
 from ..folder_tree import FolderNode
 from ..models import Folder, Message
@@ -23,6 +23,14 @@ from .common import (TypeAhead, announce, close_on_alt_f4, dismissed, focus_list
                      label_menu_items, mods, select_and_focus, set_description, set_label)
 
 log = logging.getLogger(__name__)
+
+#: Why HTML view is not offered, in words to say; None while WebKit is there to use.
+NO_HTML_VIEW = None if WebKit else "Install WebKitGTK 6.0 for HTML view."
+if WebKit and webkit_sandbox.sandbox_fails():
+    log.warning("WebKit's sandbox cannot start (%s fails): showing mail as text",
+                webkit_sandbox.BWRAP)
+    WebKit = None
+    NO_HTML_VIEW = "WebKit's sandbox cannot start on this system."
 
 
 def plain_error(e: Exception) -> str:
@@ -1766,7 +1774,7 @@ class MainWindow(Gtk.ApplicationWindow):
             self.shown_key = None
             self._show_selected()
             if on and not WebKit:
-                self.say("HTML shown as text. Install WebKitGTK 6.0 for HTML view.")
+                self.say(f"HTML shown as text. {NO_HTML_VIEW}")
             else:
                 self.say("HTML view" if on else "Text only")
         else:
