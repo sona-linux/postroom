@@ -378,6 +378,15 @@ class MainWindow(Gtk.ApplicationWindow):
         self.add_controller(sc)
         close_on_alt_f4(self)
 
+        # Alt pressed and let go, with no other key in between, goes to the menu bar. (GTK 4
+        # only underlines the letters.) Seen before anything else can use a key up.
+        self._alt_alone = False
+        alt = Gtk.EventControllerLegacy()
+        alt.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        alt.connect("event", self._alt_key)
+        self.add_controller(alt)
+        self.connect("notify::is-active", lambda *_: setattr(self, "_alt_alone", False))
+
         # GTK 4 stops at the last control instead of wrapping; wrap like QuickMail does.
         tab = Gtk.EventControllerKey()
         tab.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
@@ -391,6 +400,23 @@ class MainWindow(Gtk.ApplicationWindow):
         esc.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         esc.connect("key-pressed", self._menubar_escape)
         self.add_controller(esc)
+
+    def _alt_key(self, controller, _event):
+        event = controller.get_current_event()   # the one handed over is None in PyGObject
+        if event is None:
+            return False
+        kind = event.get_event_type()
+        if kind not in (Gdk.EventType.KEY_PRESS, Gdk.EventType.KEY_RELEASE):
+            return False
+        is_alt = event.get_keyval() in (Gdk.KEY_Alt_L, Gdk.KEY_Alt_R)
+        if kind == Gdk.EventType.KEY_PRESS:
+            self._alt_alone = is_alt and not mods(event.get_modifier_state())
+            return False
+        opens, self._alt_alone = self._alt_alone and is_alt, False
+        if opens and not self._menu_active():
+            # As F10 does: on the first menu's name. Down opens it.
+            self.menubar.get_first_child().grab_focus()
+        return False
 
     def _menu_active(self):
         return (focus_within(self, self.menubar) or

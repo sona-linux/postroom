@@ -133,7 +133,8 @@ Ctrl+1: account list.  Ctrl+2: folder tree.  Ctrl+3: message list.  Ctrl+9: stat
 Alt+I: go to the Inbox
 Enter on an account: open that account's Inbox
 Alt+A: attachments of the open message
-F10: menu bar.  Shift+F10 or the Menu key: actions for the selected message
+Alt by itself, or F10: menu bar.  Alt+F, M, V and H: File, Message, View and Help
+Shift+F10 or the Menu key: actions for the selected message
 
 Folder tree and message list
 Up / Down: move.  Right: expand, or step into.  Left: collapse, or go to the parent
