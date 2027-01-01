@@ -82,6 +82,7 @@ class Account:
 @dataclass
 class Settings:
     conversations: bool = True       # group the message list into conversations
+    newest_first_inside: bool = False  # inside a conversation: newest message first
     prefer_html: bool = False        # HTML view when the message has an HTML part
     remote_images: bool = False      # off by default: loading one can report the open to the sender
     allow_scripts: bool = False

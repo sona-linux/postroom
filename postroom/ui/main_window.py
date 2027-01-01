@@ -65,10 +65,11 @@ class RowItem(GObject.Object):
     __gtype_name__ = "PostroomRowItem"
     revision = GObject.Property(type=int, default=0)
 
-    def __init__(self, messages: list[Message], is_child: bool = False):
+    def __init__(self, messages: list[Message], is_child: bool = False, newest_first: bool = False):
         super().__init__()
-        self.messages = messages
+        self.messages = messages    # always oldest first, whatever the order of the rows
         self.is_child = is_child
+        self.newest_first = newest_first
         self._children: Gio.ListStore | None = None
 
     @property
@@ -84,10 +85,14 @@ class RowItem(GObject.Object):
     def unread(self) -> bool:
         return any(not m.seen for m in self.messages)
 
+    def in_order(self) -> list[Message]:
+        """A conversation's messages in the order its rows have."""
+        return self.messages[::-1] if self.newest_first else self.messages
+
     def children(self) -> Gio.ListStore:
         if self._children is None:
             self._children = Gio.ListStore(item_type=RowItem)
-            for m in self.messages:
+            for m in self.in_order():
                 self._children.append(RowItem([m], is_child=True))
         return self._children
 
@@ -345,6 +350,8 @@ class MainWindow(Gtk.ApplicationWindow):
             self.add_action(a)
         s = self.cfg.settings
         for name, value, fn in (("conversations", s.conversations, self._set_conversations),
+                                ("newest-first-inside", s.newest_first_inside,
+                                 self._set_newest_first_inside),
                                 ("new-mail-sound", s.new_mail_sound, self._set_new_mail_sound),
                                 ("new-mail-announce", s.new_mail_announce,
                                  self._set_new_mail_announce)):
@@ -700,7 +707,7 @@ class MainWindow(Gtk.ApplicationWindow):
             return True, [m.key for m in reversed(it.messages)]
         keys = [it.message.key]
         if row.get_parent() is not None:
-            around = [m.key for m in row.get_parent().get_item().messages]
+            around = [m.key for m in row.get_parent().get_item().in_order()]
             at = around.index(it.message.key)
             keys += around[at + 1:] + around[:at][::-1]
         return False, keys
@@ -724,7 +731,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self.messages = msgs
         self.items_by_msg = {}
         groups = threads.group(msgs, self.cfg.settings.conversations)
-        items = [RowItem(g) for g in groups]
+        items = [RowItem(g, newest_first=self.cfg.settings.newest_first_inside) for g in groups]
         for it in items:
             for m in it.messages:
                 self.items_by_msg.setdefault(m.key, []).append(it)
@@ -809,7 +816,7 @@ class MainWindow(Gtk.ApplicationWindow):
         m = row.get_item().message
         parent = row.get_parent()
         return threads.message_speech(m) if parent is None else \
-            threads.reply_speech(m, parent.get_item().messages)
+            threads.reply_speech(m, parent.get_item().in_order())
 
     def _selected_item(self) -> RowItem | None:
         row = self.msg_sel.get_selected_item()
@@ -1653,6 +1660,12 @@ class MainWindow(Gtk.ApplicationWindow):
         self.cfg.save()
         self._populate(self.messages)
         self.say("Conversations on" if on else "Conversations off")
+
+    def _set_newest_first_inside(self, on: bool):
+        self.cfg.settings.newest_first_inside = on
+        self.cfg.save()
+        self._populate(self.messages)
+        self.say("Newest first inside conversations" if on else "Oldest first inside conversations")
 
     def _set_new_mail_sound(self, on: bool):
         self.cfg.settings.new_mail_sound = on
