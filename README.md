@@ -179,8 +179,9 @@ again goes to its first message; Down goes through the rest, oldest first. Each 
 with its sender, its date and its place, like "Bob Stone, 2:00 PM, message 2 of 5", and
 Enter opens that one. Enter on the conversation itself opens its newest message, and Delete
 there deletes all of it. Left goes back to the conversation, and Left again collapses it.
-When mail comes in or goes, you stay on the message you were on. Turn grouping off in the
-View menu. Type letters to jump to a sender. Messages are marked read when you open them, not when you
+When mail comes in or goes, you stay on the message you were on. To have the newest message
+first inside conversations, choose View, Newest First inside Conversations; choose it again
+for oldest first. Turn grouping off in the View menu. Type letters to jump to a sender. Messages are marked read when you open them, not when you
 arrow past them.
 
 ## Keyboard shortcuts

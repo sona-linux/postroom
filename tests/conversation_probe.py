@@ -207,6 +207,50 @@ def script(win):
           where(win) == "conversation of 4: Fay, Re: Lunch on Friday?, uid " + str(max(inbox)) and
           not win.msg_sel.get_selected_item().get_expanded(), where(win))
 
+    # Newest first inside conversations, and back.
+    go_row = win.msg_sel.get_selected_item()
+    go_row.set_expanded(True)
+    yield 300
+    go_to(win, "Count me in.")
+    yield 400
+    sort = win.lookup_action("newest-first-inside")
+
+    def order():
+        found = []
+        for i in range(win.msg_model.get_n_items()):
+            row = win.msg_model.get_item(i)
+            if row.get_parent() is not None:
+                found.append((row.get_item().message.from_name, win._message_speech(row).rsplit("message ", 1)[1]))
+        return found
+    old = order()
+    check("oldest first to begin with", [n for n, _ in old] == ["Ann Lee", "Bob Stone", "Ann Lee", "Fay"] and
+          old[0][1] == "1 of 4", old)
+    sort.change_state(GLib.Variant.new_boolean(True))
+    yield 500
+    new = order()
+    check("newest first: Fay's message is the first", [n for n, _ in new] == ["Fay", "Ann Lee", "Bob Stone", "Ann Lee"]
+          and new[0][1] == "1 of 4", new)
+    check("turning it on: still on Bob's message", where(win).endswith(f"uid {bob}"), where(win))
+    check("it is remembered", Config.load().settings.newest_first_inside is True)
+    mail("Gus", "Re: Lunch on Friday?", "Is it still on?", "t1")
+    win.sync_current()
+    yield 1200
+    check("newest first, a reply comes: it is first, and you are still on Bob's message",
+          order()[0][0] == "Gus" and where(win).endswith(f"uid {bob}"), f"{order()} {where(win)}")
+    yield from press("Left", "Right")
+    check("Right from the conversation goes to the newest", "message: Gus" in where(win), where(win))
+    yield from press("Return")
+    yield 600
+    check("Enter opens it", "Is it still on?" in shown(win), shown(win)[:80])
+    yield from press("Escape")
+    yield 300
+    yield from press("Delete")
+    yield 900
+    check("the first one deleted: on the one below it", "message: Fay" in where(win), where(win))
+    sort.change_state(GLib.Variant.new_boolean(False))
+    yield 500
+    check("turned off: oldest first again", order() == old, order())
+
     print("ALL PASSED" if not failures else f"{len(failures)} FAILED", flush=True)
 
 
