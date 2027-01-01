@@ -84,10 +84,6 @@ class RowItem(GObject.Object):
     def unread(self) -> bool:
         return any(not m.seen for m in self.messages)
 
-    @property
-    def key(self) -> tuple:
-        return ("t", threads.thread_key(self.message)) if self.is_thread else ("m", self.message.key)
-
     def children(self) -> Gio.ListStore:
         if self._children is None:
             self._children = Gio.ListStore(item_type=RowItem)
@@ -137,7 +133,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._deferred_accounts = {}
         self._search = None
         self._search_generation = 0
-        self._search_return_key = None
+        self._search_place = None
         self._loading_more = False
         self.account: Account | None = None
         self.folder: Folder | None = None
@@ -691,17 +687,40 @@ class MainWindow(Gtk.ApplicationWindow):
         return True
 
     # ===== message list =====================================================================
-    def _populate(self, msgs: list[Message], keep_key=None, keep_pos=None):
-        """Rebuild the message list, keeping expanded conversations and the selection."""
+    def _place(self) -> tuple[bool, list]:
+        """Where you are in the message list, in a way that outlives a rebuild: whether that
+        is a whole conversation, and the messages to look for, the best one first. For one
+        message of a conversation the others follow, the next ones before the earlier ones:
+        if yours is gone, you stay in its conversation."""
+        row = self.msg_sel.get_selected_item()
+        if row is None:
+            return False, []
+        it = row.get_item()
+        if it.is_thread:
+            return True, [m.key for m in reversed(it.messages)]
+        keys = [it.message.key]
+        if row.get_parent() is not None:
+            around = [m.key for m in row.get_parent().get_item().messages]
+            at = around.index(it.message.key)
+            keys += around[at + 1:] + around[:at][::-1]
+        return False, keys
+
+    def _populate(self, msgs: list[Message], place=None, keep_pos=0):
+        """Rebuild the message list, keeping expanded conversations and the selection.
+
+        place: what to be on, as _place() gives it (where you are now, if not given).
+        keep_pos: the row to be on when nothing of that is left.
+
+        Conversations are recognised by their messages, not by a name of their own: a
+        message becomes a conversation when its answer comes, and a conversation becomes a
+        message when the rest is deleted."""
         had_focus = focus_within(self, self.msg_stack)
         expanded = set()
         for i in range(self.msg_model.get_n_items()):
             row = self.msg_model.get_item(i)
             if row.get_expanded():
-                expanded.add(row.get_item().key)
-        if keep_key is None and keep_pos is None:
-            cur = self._selected_item()
-            keep_key = cur.key if cur else None
+                expanded.update(m.key for m in row.get_item().messages)
+        whole, wanted = place or self._place()
         self.messages = msgs
         self.items_by_msg = {}
         groups = threads.group(msgs, self.cfg.settings.conversations)
@@ -709,6 +728,8 @@ class MainWindow(Gtk.ApplicationWindow):
         for it in items:
             for m in it.messages:
                 self.items_by_msg.setdefault(m.key, []).append(it)
+        present = {m.key for m in msgs}
+        target = next((k for k in wanted if k in present), None)
         self._populating = True
         try:
             self.msg_root.splice(0, self.msg_root.get_n_items(), items)
@@ -718,14 +739,17 @@ class MainWindow(Gtk.ApplicationWindow):
                 it = row.get_item()
                 if it.is_child:
                     self.items_by_msg.setdefault(it.message.key, []).append(it)
-                if row.is_expandable() and it.key in expanded:
+                holds = target is not None and any(m.key == target for m in it.messages)
+                # On one message of a conversation, the conversation has to be open.
+                if row.is_expandable() and ((holds and not whole) or
+                                            any(m.key in expanded for m in it.messages)):
                     row.set_expanded(True)
-                if pos is None and keep_key is not None and it.key == keep_key:
+                if pos is None and holds and (whole or not it.is_thread):
                     pos = i
                 i += 1
             n = self.msg_model.get_n_items()
             if pos is None:
-                pos = min(keep_pos, n - 1) if keep_pos is not None else 0
+                pos = 0 if keep_pos == Gtk.INVALID_LIST_POSITION else min(keep_pos, n - 1)
             if n:
                 self.msg_sel.set_selected(max(0, pos))
         finally:
@@ -771,13 +795,21 @@ class MainWindow(Gtk.ApplicationWindow):
         else:
             w.sender.set_text(("★ " if m.flagged else "") + m.sender)
             w.subject.set_text(m.subject or "(no subject)")
-            li.set_accessible_label(threads.message_speech(m))
+            li.set_accessible_label(self._message_speech(row))
         w.date.set_text(threads.friendly_date(m.date_ts))
         for lbl in (w.sender, w.subject):
             if item.unread:
                 lbl.add_css_class("unread")
             else:
                 lbl.remove_css_class("unread")
+
+    @staticmethod
+    def _message_speech(row) -> str:
+        """What is said for a row that is one message, on its own or in a conversation."""
+        m = row.get_item().message
+        parent = row.get_parent()
+        return threads.message_speech(m) if parent is None else \
+            threads.reply_speech(m, parent.get_item().messages)
 
     def _selected_item(self) -> RowItem | None:
         row = self.msg_sel.get_selected_item()
@@ -1357,9 +1389,8 @@ class MainWindow(Gtk.ApplicationWindow):
         SearchWindow(self, begin).present()
 
     def _start_search(self, query, offline):
-        current = self._selected_item()
         if self._search is None:
-            self._search_return_key = current.key if current else None
+            self._search_place = self._place()
         self._search_generation += 1
         self._search = (query, offline)
         self._request_search()
@@ -1400,7 +1431,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._search_generation += 1
         if self.account and self.folder:
             set_label(self.msg_view, f"{self.folder.display_name} messages")
-            self._populate(self.store.messages(self.account.id, self.folder.path), keep_key=self._search_return_key)
+            self._populate(self.store.messages(self.account.id, self.folder.path), place=self._search_place)
             self.focus_messages()
             self.say("Search cleared")
 
@@ -1489,7 +1520,7 @@ class MainWindow(Gtk.ApplicationWindow):
         if not (self.account and self.folder and acct.id == self.account.id and path == self.folder.path):
             return
         if self._search is None and (result.changed or not self.messages):
-            self._populate(self.store.messages(acct.id, path))
+            self._populate(self.store.messages(acct.id, path), keep_pos=self.msg_sel.get_selected())
         target = self._open_target
         if target and target[:2] == (acct.id, path) and started >= self._open_asked:
             # Brought up to date since it was asked for, and still not there.
@@ -1614,7 +1645,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._check_worked(acct)
         if self._search is None and result.changed and self.account and self.folder and \
                 (acct.id, path) == (self.account.id, self.folder.path):
-            self._populate(self.store.messages(acct.id, path))
+            self._populate(self.store.messages(acct.id, path), keep_pos=self.msg_sel.get_selected())
         self._notify_new(acct, result)
 
     def _set_conversations(self, on: bool):

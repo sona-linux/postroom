@@ -67,6 +67,28 @@ def message_speech(m: Message) -> str:
     return ", ".join(p for p in parts if p)
 
 
+def reply_speech(m: Message, conversation: list[Message]) -> str:
+    """One message inside an open conversation. They all have the same subject, so what
+    tells them apart comes first (who and when), then its place, oldest first. The subject
+    is only said where it is another one."""
+    words = []
+    if not m.seen:
+        words.append("Unread")
+    words += [m.sender, friendly_date(m.date_ts)]
+    place = next((n for n, other in enumerate(conversation, 1) if other.key == m.key), 0)
+    if place:
+        words.append(f"message {place} of {len(conversation)}")
+    if normalize_subject(m.subject) != normalize_subject(conversation[-1].subject):
+        words.append(m.subject or "(no subject)")
+    if m.has_attachment:
+        words.append("has attachment")
+    if m.flagged:
+        words.append("starred")
+    if m.answered:
+        words.append("replied")
+    return ", ".join(w for w in words if w)
+
+
 def senders(msgs: list[Message], limit: int = 3) -> str:
     names: list[str] = []
     for m in reversed(msgs):
